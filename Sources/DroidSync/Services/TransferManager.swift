@@ -290,7 +290,6 @@ public final class TransferManager: ObservableObject {
                 }
                 self.tasks[idx].etaSeconds = nil
             }
-            NotificationCenter.default.post(name: .transferDidComplete, object: direction)
 
         } catch is CancellationError {
             if let idx = self.tasks.firstIndex(where: { $0.id == taskID }) {
@@ -313,6 +312,19 @@ public final class TransferManager: ObservableObject {
         self.pendingRequests.removeAll { $0.taskID == taskID }
         self.isProcessingQueue = false
         self.updateTransferringState()
+
+        // Only announce the end of a whole upload batch. Posting after every
+        // single file made the file browser reload the directory repeatedly,
+        // which flashed the "Loading files..." screen for small files.
+        let hasPendingUploads = self.pendingRequests.contains { $0.direction == .upload }
+        if direction == .upload {
+            if !hasPendingUploads {
+                NotificationCenter.default.post(name: .transferDidComplete, object: direction)
+            }
+        } else {
+            NotificationCenter.default.post(name: .transferDidComplete, object: direction)
+        }
+
         self.processNextInQueue()
     }
 

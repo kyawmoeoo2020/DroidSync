@@ -255,8 +255,19 @@ public struct FileBrowserView: View {
                 .disabled(appState.selectedFileIDs.isEmpty)
                 .help(appState.selectedFileIDs.count > 1 ? "Delete \(appState.selectedFileIDs.count) Selected Items" : "Delete Selected Item")
 
+                if appState.isLoadingFiles && !appState.filesInCurrentDirectory.isEmpty {
+                    ProgressView()
+                        .scaleEffect(0.45)
+                        .frame(width: 14, height: 14)
+                        .help("Refreshing files…")
+                }
+
                 Button(action: {
-                    appState.loadFiles(at: appState.currentPath)
+                    appState.loadFiles(
+                        at: appState.currentPath,
+                        showLoadingIndicator: false,
+                        preserveSelection: true
+                    )
                 }) {
                     Image(systemName: "arrow.clockwise")
                 }
@@ -347,7 +358,7 @@ public struct FileBrowserView: View {
             }
 
             // File Table / List / Grid
-            if appState.isLoadingFiles {
+            if appState.isLoadingFiles && appState.filesInCurrentDirectory.isEmpty {
                 VStack(spacing: 12) {
                     ProgressView()
                     Text("Loading files...")

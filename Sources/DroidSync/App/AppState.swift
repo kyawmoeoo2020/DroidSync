@@ -248,9 +248,12 @@ public final class AppState: ObservableObject {
     private var scanTimer: Timer?
     private var fileLoadTask: Task<Void, Never>?
     private var packageLoadTask: Task<Void, Never>?
+    private var uploadRefreshTask: Task<Void, Never>?
     private var fileLoadGeneration = UUID()
     private var packageLoadGeneration = UUID()
     private var lastVolumeRefresh = Date.distantPast
+    private var emptyDeviceScanStreak = 0
+    private var lastLoadedPath: String?
 
     public init() {
         startDevicePolling()
@@ -265,10 +268,26 @@ public final class AppState: ObservableObject {
                 // Only reload files if an upload completed.
                 // Avoid reloading on download completions to prevent wiping multi-selection and UI thrashing!
                 if let dir = notification.object as? TransferDirection, dir == .upload {
-                    self.loadFiles(at: self.currentPath)
+                    self.scheduleUploadRefresh()
                 }
             }
             .store(in: &cancellables)
+    }
+
+    /// Uploads complete one file at a time. Reloading after every single file
+    /// made the browser flash "Loading files..." over and over when many small
+    /// files were copied, so a burst is coalesced into one quiet refresh.
+    private func scheduleUploadRefresh() {
+        uploadRefreshTask?.cancel()
+        uploadRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.loadFiles(
+                at: self.currentPath,
+                showLoadingIndicator: false,
+                preserveSelection: true
+            )
+        }
     }
 
     public func startDevicePolling() {
@@ -302,6 +321,12 @@ public final class AppState: ObservableObject {
 
             let usable = devices.filter { $0.connectionState.isUsable }
 
+            if usable.isEmpty, self.selectedDevice != nil {
+                self.emptyDeviceScanStreak += 1
+            } else if !usable.isEmpty {
+                self.emptyDeviceScanStreak = 0
+            }
+
             if let current = self.selectedDevice,
                let updated = usable.first(where: { $0.id == current.id }) {
                 if updated != current {
@@ -309,15 +334,18 @@ public final class AppState: ObservableObject {
                 }
             } else if let current = self.selectedDevice,
                       !usable.contains(where: { $0.id == current.id }) {
-                if let replacement = usable.first {
-                    self.selectDevice(replacement)
-                } else {
+                if usable.isEmpty {
+                    // Transient adb scan hiccups during a heavy transfer should
+                    // not wipe the browser. Wait for three consecutive empty scans.
+                    guard self.emptyDeviceScanStreak >= 3 else { return }
                     self.selectedDevice = nil
                     self.storageVolumes = []
                     self.selectedVolume = nil
                     self.filesInCurrentDirectory = []
                     self.installedApps = []
                     self.installedPackages = []
+                } else if let replacement = usable.first {
+                    self.selectDevice(replacement)
                 }
             } else if self.selectedDevice == nil, let first = usable.first {
                 self.selectDevice(first)
@@ -340,8 +368,10 @@ public final class AppState: ObservableObject {
         }
         guard selectedDevice?.id != device.id else { return }
 
+        uploadRefreshTask?.cancel()
         selectedDevice = device
         filesInCurrentDirectory = []
+        lastLoadedPath = nil
         selectedFileIDs.removeAll()
         lastSelectedFileID = nil
         installedApps = []
@@ -364,23 +394,47 @@ public final class AppState: ObservableObject {
     }
 
     public func navigateTo(path: String) {
-        currentPath = path
+        uploadRefreshTask?.cancel()
         currentSection = .files(path: path)
+        if currentPath == path, lastLoadedPath == path {
+            // Already showing this folder: refresh quietly instead of hiding the list.
+            selectedFileIDs.removeAll()
+            lastSelectedFileID = nil
+            loadFiles(at: path, showLoadingIndicator: false)
+            return
+        }
+        currentPath = path
         selectedFileIDs.removeAll()
         lastSelectedFileID = nil
+        // Clear the old folder so the browser shows a spinner instead of the
+        // previous folder's files while the new listing loads.
+        filesInCurrentDirectory = []
         loadFiles(at: path)
     }
 
-    public func loadFiles(at path: String) {
+    public func loadFiles(
+        at path: String,
+        showLoadingIndicator: Bool = true,
+        preserveSelection: Bool = false
+    ) {
         guard let device = selectedDevice, device.connectionState.isUsable else { return }
         let requestedPath = path.isEmpty ? "/sdcard" : path
 
         fileLoadTask?.cancel()
         let generation = UUID()
         fileLoadGeneration = generation
-        isLoadingFiles = true
-        selectedFileIDs.removeAll()
-        lastSelectedFileID = nil
+        // Only show the full-screen spinner for a folder we have not loaded yet.
+        // Re-listing the same folder (uploads, refresh, delete) never hides the
+        // current list, even if that folder is empty.
+        if showLoadingIndicator
+            && filesInCurrentDirectory.isEmpty
+            && lastLoadedPath != requestedPath {
+            isLoadingFiles = true
+        }
+        if !preserveSelection {
+            selectedFileIDs.removeAll()
+            lastSelectedFileID = nil
+        }
 
         fileLoadTask = Task { [weak self] in
             guard let self else { return }
@@ -389,7 +443,15 @@ public final class AppState: ObservableObject {
                 guard !Task.isCancelled, self.fileLoadGeneration == generation else { return }
                 self.filesInCurrentDirectory = files
                 self.currentPath = requestedPath
+                self.lastLoadedPath = requestedPath
                 self.isLoadingFiles = false
+                if preserveSelection {
+                    let validIDs = Set(files.map(\.id))
+                    self.selectedFileIDs.formIntersection(validIDs)
+                    if let anchor = self.lastSelectedFileID, !validIDs.contains(anchor) {
+                        self.lastSelectedFileID = self.selectedFileIDs.first
+                    }
+                }
                 self.lastErrorMessage = nil
             } catch {
                 guard !Task.isCancelled, self.fileLoadGeneration == generation else { return }
@@ -397,7 +459,11 @@ public final class AppState: ObservableObject {
                     // The selected volume or folder may belong to the previous
                     // phone. Fall back to internal storage instead of showing an
                     // empty browser.
-                    self.loadFiles(at: "/sdcard")
+                    self.loadFiles(
+                        at: "/sdcard",
+                        showLoadingIndicator: showLoadingIndicator,
+                        preserveSelection: preserveSelection
+                    )
                 } else {
                     self.isLoadingFiles = false
                     self.lastErrorMessage = "Could not open \(requestedPath): \(error.localizedDescription)"
