@@ -26,12 +26,19 @@ rm -rf "$TEMP_DMG_SRC"
 mkdir -p "$TEMP_DMG_SRC"
 cp -R "$APP_PATH" "$TEMP_DMG_SRC/"
 
-# If create-dmg is installed, use it for clean UI
+create_standard_dmg() {
+    echo "==> Creating standard DMG with hdiutil..."
+    ln -sfn /Applications "$TEMP_DMG_SRC/Applications"
+    rm -f "$DMG_PATH"
+    hdiutil create -volname "DroidSync" -srcfolder "$TEMP_DMG_SRC" -ov -format UDZO "$DMG_PATH"
+}
+
+# If create-dmg is installed, use it for the polished Finder layout.
 if command -v create-dmg &> /dev/null; then
     echo "==> Creating DMG using create-dmg with clean Finder layout..."
     rm -f "$DMG_PATH"
 
-    create-dmg \
+    if ! create-dmg \
         --volname "DroidSync" \
         --volicon "$VOL_ICON" \
         --background "$BG_IMAGE" \
@@ -46,11 +53,13 @@ if command -v create-dmg &> /dev/null; then
         --filesystem HFS+ \
         --overwrite \
         "$DMG_PATH" \
-        "$TEMP_DMG_SRC"
+        "$TEMP_DMG_SRC"; then
+        echo "==> create-dmg could not finish (usually a Finder automation permission)."
+        create_standard_dmg
+    fi
 else
-    echo "==> create-dmg not found, creating standard DMG with hdiutil..."
-    ln -s /Applications "$TEMP_DMG_SRC/Applications"
-    hdiutil create -volname "DroidSync" -srcfolder "$TEMP_DMG_SRC" -ov -format UDZO "$DMG_PATH"
+    echo "==> create-dmg not found."
+    create_standard_dmg
 fi
 
 rm -rf "$TEMP_DMG_SRC"
