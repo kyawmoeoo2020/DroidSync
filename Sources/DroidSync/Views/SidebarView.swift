@@ -39,16 +39,34 @@ public struct SidebarView: View {
                 Section("Connected Devices") {
                     if appState.connectedDevices.isEmpty {
                         VStack(alignment: .leading, spacing: 6) {
-                            HStack(spacing: 6) {
-                                ProgressView()
-                                    .scaleEffect(0.7)
-                                Text("Waiting for device...")
-                                    .font(.subheadline)
+                            if appState.adbAvailable {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .scaleEffect(0.7)
+                                    Text("Waiting for device...")
+                                        .font(.subheadline)
+                                        .foregroundColor(.secondary)
+                                }
+                                Text("Connect phone via USB with USB Debugging enabled, or pair via Wi-Fi.")
+                                    .font(.caption2)
                                     .foregroundColor(.secondary)
+                            } else {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "exclamationmark.triangle.fill")
+                                        .foregroundColor(.orange)
+                                    Text("ADB not found")
+                                        .font(.subheadline)
+                                        .fontWeight(.semibold)
+                                }
+                                Text("Install Android platform-tools (brew install android-platform-tools) or add adb to your PATH, then restart DroidSync.")
+                                    .font(.caption2)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Button("Locate adb…") {
+                                    locateAdb()
+                                }
+                                .controlSize(.small)
                             }
-                            Text("Connect phone via USB with USB Debugging enabled, or pair via Wi-Fi.")
-                                .font(.caption2)
-                                .foregroundColor(.secondary)
                         }
                         .padding(.vertical, 4)
                     } else {
@@ -56,7 +74,7 @@ public struct SidebarView: View {
                             DeviceRow(device: device, isSelected: appState.selectedDevice?.id == device.id)
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    appState.selectedDevice = device
+                                    appState.selectDevice(device)
                                 }
                         }
                     }
@@ -170,19 +188,19 @@ public struct SidebarView: View {
     }
 
     private func openAbout() {
-        var options: [NSApplication.AboutPanelOptionKey: Any] = [
-            .applicationName: "DroidSync",
-            .version: DroidSyncApp.appVersion,
-            .credits: NSAttributedString(
-                string: "Developed by Kyaw Moe Oo\n\nHigh-performance native Android sync tool for macOS",
-                attributes: [.foregroundColor: NSColor.secondaryLabelColor]
-            )
-        ]
-        if let icon = appLogo {
-            options[.applicationIcon] = icon
-        }
+        DroidSyncApp.showAboutPanel()
+    }
 
-        NSApplication.shared.orderFrontStandardAboutPanel(options: options)
+    private func locateAdb() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.message = "Choose the adb executable, usually inside Android/sdk/platform-tools."
+        panel.prompt = "Use This adb"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        ADBManager.shared.setCustomAdbPath(url.path)
+        appState.refreshDevices()
     }
 
     private func isCurrentPath(_ path: String) -> Bool {
@@ -208,23 +226,33 @@ private struct DeviceRow: View {
                     .font(.body)
                     .fontWeight(isSelected ? .semibold : .regular)
                     .lineLimit(1)
-                HStack(spacing: 4) {
-                    Text(device.osVersion)
-                    Text("•")
-                    Text("\(device.batteryLevel)%")
-                    if device.isCharging {
-                        Image(systemName: "bolt.fill")
-                            .font(.system(size: 8))
-                            .foregroundColor(.green)
+
+                if let guidance = device.connectionState.guidance {
+                    Text(guidance)
+                        .font(.caption2)
+                        .foregroundColor(.orange)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else {
+                    HStack(spacing: 4) {
+                        Text(device.osVersion)
+                        Text("•")
+                        Text("\(device.batteryLevel)%")
+                        if device.isCharging {
+                            Image(systemName: "bolt.fill")
+                                .font(.system(size: 8))
+                                .foregroundColor(.green)
+                        }
                     }
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
                 }
-                .font(.caption2)
-                .foregroundColor(.secondary)
             }
             Spacer()
         }
         .padding(.vertical, 4)
         .padding(.horizontal, 6)
+        .opacity(device.connectionState.isUsable ? 1 : 0.75)
         .background(isSelected ? Color.accentColor.opacity(0.15) : Color.clear)
         .cornerRadius(6)
     }

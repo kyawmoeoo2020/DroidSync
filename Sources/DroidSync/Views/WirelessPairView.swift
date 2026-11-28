@@ -8,6 +8,9 @@ public struct WirelessPairView: View {
     @State private var connectPort = "5555"
     @State private var statusText = ""
     @State private var isProcessing = false
+    @State private var isError = false
+    @AppStorage("wirelessLastHost") private var savedHost = ""
+    @AppStorage("wirelessLastConnectPort") private var savedConnectPort = "5555"
 
     public var body: some View {
         ScrollView {
@@ -109,42 +112,86 @@ public struct WirelessPairView: View {
                         }
                         .buttonStyle(.bordered)
                         .disabled(ipAddress.isEmpty || connectPort.isEmpty || isProcessing)
+
+                        Button("Disconnect") {
+                            disconnectDevice()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(ipAddress.isEmpty || connectPort.isEmpty || isProcessing)
+                    }
+
+                    if !savedHost.isEmpty {
+                        Text("Last used: \(savedHost):\(savedConnectPort)")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
                     }
                 }
 
                 if !statusText.isEmpty {
                     HStack {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundColor(.accentColor)
+                        Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle.fill")
+                            .foregroundColor(isError ? .orange : .accentColor)
                         Text(statusText)
                             .font(.subheadline)
+                            .textSelection(.enabled)
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.accentColor.opacity(0.12))
+                    .background((isError ? Color.orange : Color.accentColor).opacity(0.12))
                     .cornerRadius(8)
                 }
             }
             .padding(24)
         }
+        .onAppear {
+            if ipAddress.isEmpty, !savedHost.isEmpty {
+                ipAddress = savedHost
+            }
+            if connectPort == "5555", !savedConnectPort.isEmpty {
+                connectPort = savedConnectPort
+            }
+        }
     }
 
     private func pairDevice() {
-        guard let pPort = Int(pairingPort) else { return }
+        guard let pPort = Int(pairingPort), (1...65535).contains(pPort) else {
+            statusText = "Pairing port must be a number between 1 and 65535."
+            isError = true
+            return
+        }
+        let code = pairingCode.trimmingCharacters(in: .whitespaces)
+        guard code.count >= 4 else {
+            statusText = "Enter the pairing code shown on your phone."
+            isError = true
+            return
+        }
+        let host = ipAddress.trimmingCharacters(in: .whitespaces)
+        guard isValidHost(host) else {
+            statusText = "Enter a valid phone IP address, for example 192.168.1.105."
+            isError = true
+            return
+        }
+
         isProcessing = true
-        statusText = "Pairing with \(ipAddress):\(pPort)..."
+        statusText = "Pairing with \(host):\(pPort)..."
+        isError = false
 
         Task {
             do {
-                let res = try await ADBManager.shared.pairWireless(host: ipAddress, port: pPort, code: pairingCode)
+                let res = try await ADBManager.shared.pairWireless(host: host, port: pPort, code: code)
                 await MainActor.run {
                     self.statusText = "Pairing Result: \(res.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    self.isError = res.localizedCaseInsensitiveContains("failed")
+                        || res.localizedCaseInsensitiveContains("cannot")
                     self.isProcessing = false
+                    self.savedHost = host
+                    self.savedConnectPort = self.connectPort
                     self.appState.refreshDevices()
                 }
             } catch {
                 await MainActor.run {
                     self.statusText = "Failed to pair: \(error.localizedDescription)"
+                    self.isError = true
                     self.isProcessing = false
                 }
             }
@@ -152,25 +199,72 @@ public struct WirelessPairView: View {
     }
 
     private func connectDirect() {
-        guard let cPort = Int(connectPort) else { return }
+        guard let cPort = Int(connectPort), (1...65535).contains(cPort) else {
+            statusText = "Connect port must be a number between 1 and 65535."
+            isError = true
+            return
+        }
+        let host = ipAddress.trimmingCharacters(in: .whitespaces)
+        guard isValidHost(host) else {
+            statusText = "Enter a valid phone IP address, for example 192.168.1.105."
+            isError = true
+            return
+        }
+
         isProcessing = true
-        statusText = "Connecting to \(ipAddress):\(cPort)..."
+        statusText = "Connecting to \(host):\(cPort)..."
+        isError = false
 
         Task {
             do {
-                let res = try await ADBManager.shared.connectWireless(host: ipAddress, port: cPort)
+                let res = try await ADBManager.shared.connectWireless(host: host, port: cPort)
                 await MainActor.run {
                     self.statusText = "Connect Result: \(res.trimmingCharacters(in: .whitespacesAndNewlines))"
+                    self.isError = !res.localizedCaseInsensitiveContains("connected to")
                     self.isProcessing = false
+                    self.savedHost = host
+                    self.savedConnectPort = self.connectPort
                     self.appState.refreshDevices()
                 }
             } catch {
                 await MainActor.run {
                     self.statusText = "Failed to connect: \(error.localizedDescription)"
+                    self.isError = true
                     self.isProcessing = false
                 }
             }
         }
+    }
+
+    private func disconnectDevice() {
+        guard let cPort = Int(connectPort) else { return }
+        let host = ipAddress.trimmingCharacters(in: .whitespaces)
+        isProcessing = true
+        statusText = "Disconnecting \(host):\(cPort)..."
+
+        Task {
+            do {
+                let res = try await ADBManager.shared.disconnectWireless(host: host, port: cPort)
+                await MainActor.run {
+                    self.statusText = res.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.isError = false
+                    self.isProcessing = false
+                    self.appState.refreshDevices()
+                }
+            } catch {
+                await MainActor.run {
+                    self.statusText = "Failed to disconnect: \(error.localizedDescription)"
+                    self.isError = true
+                    self.isProcessing = false
+                }
+            }
+        }
+    }
+
+    private func isValidHost(_ host: String) -> Bool {
+        // Accept IPv4/hostname-style addresses; adb also accepts mDNS names.
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-_:"))
+        return !host.isEmpty && host.rangeOfCharacter(from: allowed.inverted) == nil
     }
 }
 

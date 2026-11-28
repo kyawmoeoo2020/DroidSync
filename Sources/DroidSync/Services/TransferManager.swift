@@ -19,6 +19,7 @@ public final class TransferManager: ObservableObject {
         let remotePath: String
         let direction: TransferDirection
         let isDirectory: Bool
+        let cancellation: TransferCancellationToken
     }
 
     private var pendingRequests: [TransferRequest] = []
@@ -47,6 +48,7 @@ public final class TransferManager: ObservableObject {
         isDirectory: Bool = false
     ) {
         let task = TransferTask(
+            serial: serial,
             filename: filename,
             sourcePath: remotePath,
             destinationPath: destinationURL.path,
@@ -63,7 +65,8 @@ public final class TransferManager: ObservableObject {
             localURL: destinationURL,
             remotePath: remotePath,
             direction: .download,
-            isDirectory: isDirectory
+            isDirectory: isDirectory,
+            cancellation: TransferCancellationToken()
         ))
 
         processNextInQueue()
@@ -82,6 +85,7 @@ public final class TransferManager: ObservableObject {
         FileManager.default.fileExists(atPath: localURL.path, isDirectory: &isDir)
 
         let task = TransferTask(
+            serial: serial,
             filename: filename,
             sourcePath: localURL.path,
             destinationPath: targetRemote,
@@ -98,7 +102,8 @@ public final class TransferManager: ObservableObject {
             localURL: localURL,
             remotePath: targetRemote,
             direction: .upload,
-            isDirectory: isDir.boolValue
+            isDirectory: isDir.boolValue,
+            cancellation: TransferCancellationToken()
         ))
 
         processNextInQueue()
@@ -129,23 +134,48 @@ public final class TransferManager: ObservableObject {
 
     /// Cancels a specific transfer task
     public func cancelTask(id: UUID) {
+        if let request = pendingRequests.first(where: { $0.taskID == id }) {
+            request.cancellation.cancel()
+        }
         if currentActiveTaskId == id {
             activeExecutionTask?.cancel()
-            ADBManager.shared.cancelActiveTransfer()
-            if let idx = tasks.firstIndex(where: { $0.id == id }) {
-                tasks[idx].status = .cancelled
-                tasks[idx].errorMessage = "Cancelled by user"
-                tasks[idx].etaSeconds = nil
-            }
-        } else {
-            pendingRequests.removeAll { $0.taskID == id }
-            if let idx = tasks.firstIndex(where: { $0.id == id }) {
-                tasks[idx].status = .cancelled
-                tasks[idx].errorMessage = "Cancelled by user"
-                tasks[idx].etaSeconds = nil
-            }
+        }
+        pendingRequests.removeAll { $0.taskID == id }
+        if let idx = tasks.firstIndex(where: { $0.id == id }),
+           tasks[idx].status == .queued || tasks[idx].status == .transferring {
+            tasks[idx].status = .cancelled
+            tasks[idx].errorMessage = "Cancelled by user"
+            tasks[idx].etaSeconds = nil
         }
         updateTransferringState()
+    }
+
+    /// Re-queues a failed or cancelled transfer with a fresh cancellation token.
+    public func retryTask(id: UUID) {
+        guard let task = tasks.first(where: { $0.id == id }),
+              task.status == .failed || task.status == .cancelled,
+              !task.serial.isEmpty else { return }
+
+        switch task.direction {
+        case .download:
+            enqueueDownload(
+                serial: task.serial,
+                remotePath: task.sourcePath,
+                filename: task.filename,
+                sizeBytes: task.totalBytes,
+                destinationURL: URL(fileURLWithPath: task.destinationPath),
+                isDirectory: task.isDirectory
+            )
+        case .upload:
+            let remoteDirectory = (task.destinationPath as NSString).deletingLastPathComponent
+            enqueueUpload(
+                serial: task.serial,
+                localURL: URL(fileURLWithPath: task.sourcePath),
+                remoteDirectory: remoteDirectory
+            )
+        }
+
+        tasks.removeAll { $0.id == id }
     }
 
     /// Cancels all active and queued transfers
@@ -228,7 +258,9 @@ public final class TransferManager: ObservableObject {
                     serial: serial,
                     remotePath: remotePath,
                     localURL: localURL,
-                    totalBytes: initialTotalBytes
+                    totalBytes: initialTotalBytes,
+                    isDirectory: request.isDirectory,
+                    cancellation: request.cancellation
                 ) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         guard let self = self else { return }
@@ -240,7 +272,9 @@ public final class TransferManager: ObservableObject {
                     serial: serial,
                     localURL: localURL,
                     remotePath: remotePath,
-                    totalBytes: initialTotalBytes
+                    totalBytes: initialTotalBytes,
+                    isDirectory: request.isDirectory,
+                    cancellation: request.cancellation
                 ) { [weak self] progress in
                     Task { @MainActor [weak self] in
                         guard let self = self else { return }

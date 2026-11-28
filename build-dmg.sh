@@ -57,6 +57,17 @@ rm -rf "$TEMP_DMG_SRC"
 
 if [ -f "$DMG_PATH" ]; then
     DMG_SIZE=$(ls -lh "$DMG_PATH" | awk '{print $5}')
+
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        echo "==> Notarizing DMG with profile '$NOTARY_PROFILE'..."
+        xcrun notarytool submit "$DMG_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+        xcrun stapler staple "$DMG_PATH"
+        xcrun stapler validate "$DMG_PATH"
+        echo "==> Notarization and stapling complete."
+    else
+        echo "==> Skipping notarization (set NOTARY_PROFILE to enable)."
+    fi
+
     echo "==> Done! macOS DMG created successfully:"
     echo "    $DMG_PATH ($DMG_SIZE)"
     echo "You can test open with: open \"$DMG_PATH\""

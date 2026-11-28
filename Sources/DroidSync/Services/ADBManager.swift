@@ -56,11 +56,75 @@ private final class ActiveProcessHolder: @unchecked Sendable {
     }
 }
 
+/// A per-operation cancellation handle. Each transfer, preview, or screenshot
+/// gets its own token so cancelling one operation can never terminate another.
+public final class TransferCancellationToken: @unchecked Sendable {
+    private let holder = ActiveProcessHolder()
+
+    public init() {}
+
+    public func cancel() {
+        holder.terminate()
+    }
+
+    fileprivate func bind(_ process: Process?) {
+        holder.set(process)
+    }
+
+    fileprivate var wasCancelled: Bool {
+        holder.wasCancelled
+    }
+}
+
 public final class ADBManager: @unchecked Sendable {
     public static let shared = ADBManager()
 
+    private let logger = Logger(subsystem: "com.kyawmoeoo.droidsync", category: "ADB")
     private var cachedAdbPath: String?
     private let activeProcessHolder = ActiveProcessHolder()
+
+    private struct CachedStaticSpecs: Sendable {
+        var name: String
+        var manufacturer: String
+        var model: String
+        var osVersion: String
+        var hardware: DeviceHardwareSpecs
+        var software: DeviceSoftwareSpecs
+        var ipFetchedAt: Date
+    }
+
+    private var specsCache: [String: CachedStaticSpecs] = [:]
+    private let specsLock = NSLock()
+
+    private var cachedScrcpyPath: String?
+    private var didResolveScrcpy = false
+    private let scrcpyLock = NSLock()
+
+    private static let lsDateFormatters: [DateFormatter] = {
+        let f1 = DateFormatter()
+        f1.locale = Locale(identifier: "en_US_POSIX")
+        f1.dateFormat = "yyyy-MM-dd HH:mm"
+
+        let f2 = DateFormatter()
+        f2.locale = Locale(identifier: "en_US_POSIX")
+        f2.dateFormat = "MMM d HH:mm"
+
+        let f3 = DateFormatter()
+        f3.locale = Locale(identifier: "en_US_POSIX")
+        f3.dateFormat = "MMM d yyyy"
+
+        return [f1, f2, f3]
+    }()
+
+    private static func parseLsDate(_ string: String) -> Date? {
+        let clean = string.trimmingCharacters(in: .whitespaces)
+        for formatter in lsDateFormatters {
+            if let d = formatter.date(from: clean) {
+                return d
+            }
+        }
+        return nil
+    }
 
     public init() {}
 
@@ -100,6 +164,15 @@ public final class ADBManager: @unchecked Sendable {
     public func setCustomAdbPath(_ path: String) {
         if FileManager.default.isExecutableFile(atPath: path) {
             cachedAdbPath = path
+        }
+    }
+
+    /// Async ADB availability check that never blocks the main thread.
+    public func adbAvailability() async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: self.resolveAdbPath() != nil)
+            }
         }
     }
 
@@ -207,6 +280,36 @@ public final class ADBManager: @unchecked Sendable {
         return res.stderr
     }
 
+    /// Executes an ADB command and throws when the command reported a failure.
+    /// Android's `rm`, `mkdir`, and `pm` commands can print a failure while still
+    /// exiting with code 0, so the output is inspected as well.
+    @discardableResult
+    public func executeAdbChecked(_ arguments: [String], action: String) async throws -> String {
+        let res = try await executeAdbDetailed(arguments)
+        try Self.throwIfFailed(res, action: action)
+        return res.combinedOutput
+    }
+
+    static func throwIfFailed(_ res: ProcessExecutionResult, action: String) throws {
+        let output = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = output.lowercased()
+        let failedText = lower.contains("failure")
+            || lower.contains("permission denied")
+            || lower.contains("read-only file system")
+            || lower.contains("no such file")
+            || lower.contains("not found")
+            || lower.contains("error:")
+        if res.exitCode != 0 || (failedText && !output.isEmpty) {
+            let code = res.exitCode != 0 ? res.exitCode : 1
+            let message = output.isEmpty ? "\(action) failed on the device." : output
+            throw NSError(
+                domain: "ADBManager",
+                code: Int(code),
+                userInfo: [NSLocalizedDescriptionKey: message]
+            )
+        }
+    }
+
     /// Execute an ADB command and capture binary data from stdout
     public func executeAdbBinary(_ arguments: [String]) async throws -> Data {
         guard let adb = resolveAdbPath() else {
@@ -269,88 +372,366 @@ public final class ADBManager: @unchecked Sendable {
         }
     }
 
-    /// Scan for connected devices
+    /// Scan for connected devices. Unauthorized and offline devices are included
+    /// so the sidebar can explain what the user needs to do instead of silently
+    /// showing an empty list.
     public func scanDevices() async -> [Device] {
         guard let output = try? await executeAdb(["devices", "-l"]) else {
             return []
         }
 
-        var devices: [Device] = []
-        let lines = output.components(separatedBy: .newlines)
+        var devices = Self.parseDeviceList(output)
+        for index in devices.indices where devices[index].connectionState.isUsable {
+            let serial = devices[index].id
+            if let details = await fetchDeviceDetails(serial: serial) {
+                devices[index].name = details.name
+                devices[index].manufacturer = details.manufacturer
+                devices[index].model = details.model
+                devices[index].osVersion = details.osVersion
+                devices[index].batteryLevel = details.batteryLevel
+                devices[index].isCharging = details.isCharging
+                devices[index].batteryTempCelsius = details.batteryTemp
+                devices[index].storage = details.storage
+                devices[index].hardware = details.hardware
+                devices[index].software = details.software
+            }
+        }
+        return devices
+    }
 
-        for line in lines {
+    /// Parses the raw `adb devices -l` output. Kept pure so it can be unit tested.
+    public static func parseDeviceList(_ output: String) -> [Device] {
+        var devices: [Device] = []
+        for line in output.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.isEmpty || trimmed.hasPrefix("List of devices") || trimmed.hasPrefix("*") {
                 continue
             }
 
-            let parts = trimmed.split(separator: " ").map(String.init)
+            let parts = trimmed.split(whereSeparator: \.isWhitespace).map(String.init)
             guard parts.count >= 2 else { continue }
 
             let serial = parts[0]
-            let status = parts[1]
-
-            guard status == "device" else { continue }
-
-            var model = "Android Device"
-            var manufacturer = "Generic"
+            let rawStatus = parts[1]
+            let state = DeviceConnectionState(rawValue: rawStatus) ?? .unknown
             let connectionType: ConnectionType = serial.contains(":") ? .wifi : .usb
 
+            var fallbackModel = "Android Device"
+            var fallbackManufacturer = "Generic"
             for part in parts.dropFirst(2) {
                 if part.hasPrefix("model:") {
-                    model = part.replacingOccurrences(of: "model:", with: "").replacingOccurrences(of: "_", with: " ")
+                    fallbackModel = part.replacingOccurrences(of: "model:", with: "").replacingOccurrences(of: "_", with: " ")
                 } else if part.hasPrefix("device:") {
-                    manufacturer = part.replacingOccurrences(of: "device:", with: "").capitalized
+                    fallbackManufacturer = part.replacingOccurrences(of: "device:", with: "").capitalized
                 }
             }
 
-            var device = Device(
+            devices.append(Device(
                 id: serial,
-                name: model,
-                manufacturer: manufacturer,
-                model: model,
+                name: fallbackModel,
+                manufacturer: fallbackManufacturer,
+                model: fallbackModel,
                 platform: .android,
                 connectionType: connectionType,
-                osVersion: "Android",
-                isConnected: true
-            )
-
-            if let details = await fetchDeviceDetails(serial: serial) {
-                device.osVersion = details.osVersion
-                device.batteryLevel = details.batteryLevel
-                device.isCharging = details.isCharging
-                device.batteryTempCelsius = details.batteryTemp
-                device.storage = details.storage
-            }
-
-            devices.append(device)
+                osVersion: state.isUsable ? "Android" : state.guidance ?? "Not ready",
+                isConnected: state.isUsable,
+                connectionState: state
+            ))
         }
-
         return devices
     }
 
-    private struct QuickDetails {
+    private struct FullDeviceDetails: Sendable {
+        var name: String
+        var manufacturer: String
+        var model: String
         var osVersion: String
         var batteryLevel: Int
         var isCharging: Bool
         var batteryTemp: Double
         var storage: StorageInfo
+        var hardware: DeviceHardwareSpecs
+        var software: DeviceSoftwareSpecs
     }
 
-    private func fetchDeviceDetails(serial: String) async -> QuickDetails? {
-        async let osRaw = executeAdb(["-s", serial, "shell", "getprop", "ro.build.version.release"])
-        async let batteryRaw = executeAdb(["-s", serial, "shell", "dumpsys", "battery"])
-        async let dfRaw = executeAdb(["-s", serial, "shell", "df", "/sdcard"])
+    private func fetchDeviceDetails(serial: String) async -> FullDeviceDetails? {
+        let cachedStatic = specsLock.withLock { specsCache[serial] }
 
-        let os = (try? await osRaw)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let batteryStr = (try? await batteryRaw) ?? ""
-        let dfStr = (try? await dfRaw) ?? ""
+        if let cached = cachedStatic {
+            // Fast lightweight refresh for dynamic telemetry only. Static data
+            // (model, CPU, display) never changes, but the Wi-Fi IP can change
+            // when the phone joins another network, so refresh it periodically.
+            let shouldRefreshIP = Date().timeIntervalSince(cached.ipFetchedAt) > 60
+            let ipCommand = shouldRefreshIP ? #"echo "===IP==="; ip -4 addr show wlan0 2>/dev/null | grep "inet " | head -n 1"# : ""
+            let script = """
+            echo "===BATTERY==="; dumpsys battery 2>/dev/null; echo "===DF==="; df -k /sdcard 2>/dev/null || df /sdcard 2>/dev/null; echo "===MEM==="; cat /proc/meminfo 2>/dev/null | grep -E "MemAvailable"; \(ipCommand)
+            """
+            let raw = (try? await executeAdb(["-s", serial, "shell", "sh", "-c", script])) ?? ""
+            let sections = parseOutputSections(raw)
 
+            let (level, charging, temp, volt, tech) = parseBatterySection(sections["BATTERY"] ?? "")
+            let storage = parseStorageSection(sections["DF"] ?? "")
+            var hw = cached.hardware
+            hw.batteryVoltageMv = volt
+            if !tech.isEmpty { hw.batteryTech = tech }
+
+            if let memLines = sections["MEM"] {
+                for line in memLines.components(separatedBy: .newlines) {
+                    if line.contains("MemAvailable:"), let kb = extractKilobytes(from: line) {
+                        hw.availableRamBytes = kb * 1024
+                    }
+                }
+            }
+
+            var sw = cached.software
+            var ipFetchedAt = cached.ipFetchedAt
+            if shouldRefreshIP {
+                let ip = Self.parseIPAddress(sections["IP"] ?? "")
+                if !ip.isEmpty {
+                    sw.ipAddress = ip
+                }
+                ipFetchedAt = Date()
+            }
+
+            let refreshed = CachedStaticSpecs(
+                name: cached.name,
+                manufacturer: cached.manufacturer,
+                model: cached.model,
+                osVersion: cached.osVersion,
+                hardware: hw,
+                software: sw,
+                ipFetchedAt: ipFetchedAt
+            )
+            specsLock.withLock {
+                specsCache[serial] = refreshed
+            }
+
+            return FullDeviceDetails(
+                name: cached.name,
+                manufacturer: cached.manufacturer,
+                model: cached.model,
+                osVersion: cached.osVersion,
+                batteryLevel: level,
+                isCharging: charging,
+                batteryTemp: temp,
+                storage: storage,
+                hardware: hw,
+                software: sw
+            )
+        }
+
+        // First-time comprehensive query for full software & hardware specifications
+        let compoundScript = """
+        echo "===PROPS==="; getprop; echo "===MEM==="; cat /proc/meminfo 2>/dev/null; echo "===WM==="; wm size 2>/dev/null; wm density 2>/dev/null; echo "===BATTERY==="; dumpsys battery 2>/dev/null; echo "===DF==="; df -k /sdcard 2>/dev/null || df /sdcard 2>/dev/null; echo "===KERNEL==="; uname -r 2>/dev/null; echo "===IP==="; ip -4 addr show wlan0 2>/dev/null | grep "inet " | head -n 1; echo "===CORES==="; cat /sys/devices/system/cpu/present 2>/dev/null || nproc 2>/dev/null; echo "===SELINUX==="; getenforce 2>/dev/null
+        """
+
+        guard let rawOutput = try? await executeAdb(["-s", serial, "shell", "sh", "-c", compoundScript]) else {
+            return nil
+        }
+
+        let sections = parseOutputSections(rawOutput)
+        let props = parsePropsSection(sections["PROPS"] ?? "")
+
+        // Determine true manufacturer & commercial marketing name
+        var manufacturer = props["ro.product.manufacturer"] ?? props["ro.product.brand"] ?? "Generic"
+        manufacturer = manufacturer.capitalized
+
+        var marketingName = props["ro.product.marketname"] ?? ""
+        if marketingName.isEmpty {
+            marketingName = props["ro.product.model"] ?? "Android Device"
+        }
+        marketingName = marketingName.replacingOccurrences(of: "_", with: " ")
+
+        let rawModel = props["ro.product.model"] ?? marketingName
+        let osRelease = props["ro.build.version.release"] ?? ""
+        let osVersion = osRelease.isEmpty ? "Android" : "Android \(osRelease)"
+        let apiLevel = Int(props["ro.build.version.sdk"] ?? "0") ?? 0
+        let securityPatch = props["ro.build.version.security_patch"] ?? ""
+        let buildNumber = props["ro.build.display.id"] ?? props["ro.build.id"] ?? ""
+        let cpuAbi = props["ro.product.cpu.abi"] ?? "arm64-v8a"
+
+        // Determine friendly processor description
+        let socModel = props["ro.soc.model"] ?? ""
+        let socMfr = props["ro.soc.manufacturer"] ?? ""
+        let board = props["ro.board.platform"] ?? ""
+        let hardwareName = props["ro.hardware"] ?? ""
+
+        var processor = "ARM Processor"
+        if !socModel.isEmpty {
+            if !socMfr.isEmpty && !socModel.lowercased().contains(socMfr.lowercased()) {
+                processor = "\(socMfr.capitalized) \(socModel)"
+            } else {
+                processor = socModel
+            }
+        } else if !board.isEmpty {
+            processor = board.uppercased()
+        } else if !hardwareName.isEmpty {
+            processor = hardwareName.capitalized
+        }
+
+        // Memory (RAM) parsing
+        var totalRamBytes: Int64 = 0
+        var availableRamBytes: Int64 = 0
+        if let memStr = sections["MEM"] {
+            for line in memStr.components(separatedBy: .newlines) {
+                if line.contains("MemTotal:"), let kb = extractKilobytes(from: line) {
+                    totalRamBytes = kb * 1024
+                } else if line.contains("MemAvailable:"), let kb = extractKilobytes(from: line) {
+                    availableRamBytes = kb * 1024
+                }
+            }
+        }
+
+        // Display (Resolution & DPI) parsing
+        var displayResolution = ""
+        var displayDensityDpi = 0
+        if let wmStr = sections["WM"] {
+            for line in wmStr.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.contains("size:") {
+                    let parts = trimmed.components(separatedBy: ":")
+                    if let res = parts.last?.trimmingCharacters(in: .whitespaces) {
+                        displayResolution = res.replacingOccurrences(of: "x", with: " × ")
+                    }
+                } else if trimmed.contains("density:") {
+                    let parts = trimmed.components(separatedBy: ":")
+                    if let densStr = parts.last?.trimmingCharacters(in: .whitespaces) {
+                        displayDensityDpi = Int(densStr) ?? 0
+                    }
+                }
+            }
+        }
+
+        // CPU Core count
+        var cpuCores = 8
+        if let coresStr = sections["CORES"]?.trimmingCharacters(in: .whitespacesAndNewlines), !coresStr.isEmpty {
+            if coresStr.contains("-"), let last = coresStr.components(separatedBy: "-").last, let maxIndex = Int(last) {
+                cpuCores = maxIndex + 1
+            } else if let num = Int(coresStr) {
+                cpuCores = num
+            }
+        }
+
+        // Battery parsing
+        let (level, charging, temp, voltage, tech) = parseBatterySection(sections["BATTERY"] ?? "")
+
+        // Storage parsing
+        let storage = parseStorageSection(sections["DF"] ?? "")
+
+        // Kernel & IP address
+        let kernel = sections["KERNEL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let ip = Self.parseIPAddress(sections["IP"] ?? "")
+        let selinux = sections["SELINUX"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let selinuxStatus = selinux.isEmpty ? "Unknown" : selinux
+
+        let hwSpecs = DeviceHardwareSpecs(
+            processor: processor,
+            cpuArchitecture: cpuAbi,
+            cpuCores: cpuCores,
+            totalRamBytes: totalRamBytes,
+            availableRamBytes: availableRamBytes,
+            displayResolution: displayResolution,
+            displayDensityDpi: displayDensityDpi,
+            batteryVoltageMv: voltage,
+            batteryTech: tech.isEmpty ? "Li-ion" : tech
+        )
+
+        let swSpecs = DeviceSoftwareSpecs(
+            apiLevel: apiLevel,
+            securityPatch: securityPatch,
+            buildNumber: buildNumber,
+            kernelVersion: kernel,
+            ipAddress: ip,
+            selinuxStatus: selinuxStatus
+        )
+
+        let cached = CachedStaticSpecs(
+            name: marketingName,
+            manufacturer: manufacturer,
+            model: rawModel,
+            osVersion: osVersion,
+            hardware: hwSpecs,
+            software: swSpecs,
+            ipFetchedAt: Date()
+        )
+
+        specsLock.withLock {
+            specsCache[serial] = cached
+        }
+
+        return FullDeviceDetails(
+            name: marketingName,
+            manufacturer: manufacturer,
+            model: rawModel,
+            osVersion: osVersion,
+            batteryLevel: level,
+            isCharging: charging,
+            batteryTemp: temp,
+            storage: storage,
+            hardware: hwSpecs,
+            software: swSpecs
+        )
+    }
+
+    private func parseOutputSections(_ output: String) -> [String: String] {
+        var sections: [String: String] = [:]
+        var currentSection = ""
+        var currentBuffer: [String] = []
+
+        for line in output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("===") && trimmed.hasSuffix("===") {
+                if !currentSection.isEmpty {
+                    sections[currentSection] = currentBuffer.joined(separator: "\n")
+                }
+                currentSection = trimmed.replacingOccurrences(of: "=", with: "").trimmingCharacters(in: .whitespaces)
+                currentBuffer.removeAll()
+            } else {
+                currentBuffer.append(line)
+            }
+        }
+        if !currentSection.isEmpty {
+            sections[currentSection] = currentBuffer.joined(separator: "\n")
+        }
+        return sections
+    }
+
+    private func parsePropsSection(_ raw: String) -> [String: String] {
+        var map: [String: String] = [:]
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard trimmed.hasPrefix("["), let closingBracket = trimmed.firstIndex(of: "]") else { continue }
+            let key = String(trimmed[trimmed.index(after: trimmed.startIndex)..<closingBracket])
+            if let secondOpening = trimmed[closingBracket...].firstIndex(of: "["),
+               let secondClosing = trimmed[secondOpening...].firstIndex(of: "]") {
+                let val = String(trimmed[trimmed.index(after: secondOpening)..<secondClosing])
+                map[key] = val
+            }
+        }
+        return map
+    }
+
+    static func parseIPAddress(_ raw: String) -> String {
+        let parts = raw.split(whereSeparator: \.isWhitespace)
+        guard let inetIndex = parts.firstIndex(of: "inet"),
+              parts.indices.contains(inetIndex + 1) else { return "" }
+        let candidate = parts[inetIndex + 1].components(separatedBy: "/").first ?? ""
+        let octets = candidate.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4,
+              octets.allSatisfy({ Int($0).map { (0...255).contains($0) } ?? false }) else {
+            return ""
+        }
+        return candidate
+    }
+
+    private func parseBatterySection(_ raw: String) -> (level: Int, isCharging: Bool, temp: Double, voltage: Int, tech: String) {
         var level = 100
         var charging = false
         var temp = 25.0
+        var voltage = 0
+        var tech = "Li-ion"
 
-        for line in batteryStr.components(separatedBy: .newlines) {
+        for line in raw.components(separatedBy: .newlines) {
             let trimmed = line.trimmingCharacters(in: .whitespaces)
             if trimmed.hasPrefix("level:") {
                 level = Int(trimmed.components(separatedBy: ":").last?.trimmingCharacters(in: .whitespaces) ?? "100") ?? 100
@@ -360,34 +741,58 @@ public final class ADBManager: @unchecked Sendable {
             } else if trimmed.hasPrefix("temperature:") {
                 let rawTemp = Double(trimmed.components(separatedBy: ":").last?.trimmingCharacters(in: .whitespaces) ?? "250") ?? 250
                 temp = rawTemp / 10.0
+            } else if trimmed.hasPrefix("voltage:") {
+                voltage = Int(trimmed.components(separatedBy: ":").last?.trimmingCharacters(in: .whitespaces) ?? "0") ?? 0
+            } else if trimmed.hasPrefix("technology:") {
+                tech = trimmed.components(separatedBy: ":").last?.trimmingCharacters(in: .whitespaces) ?? "Li-ion"
             }
         }
+        return (level, charging, temp, voltage, tech)
+    }
 
+    private func parseStorageSection(_ raw: String) -> StorageInfo {
         var storage = StorageInfo()
-        let dfLines = dfStr.components(separatedBy: .newlines)
-        if dfLines.count > 1 {
-            let parts = dfLines[1].split(whereSeparator: \.isWhitespace)
-            if parts.count >= 4 {
-                let total1k = Int64(parts[1]) ?? 0
-                let free1k = Int64(parts[3]) ?? 0
-                storage.totalBytes = total1k * 1024
-                storage.freeBytes = free1k * 1024
+        let lines = raw.components(separatedBy: .newlines)
+        for line in lines {
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            let numericTokens = parts.compactMap { Int64($0) }
+            // Typical df line has Total, Used, Available
+            if numericTokens.count >= 2 {
+                let total1k = numericTokens[0]
+                let free1k = numericTokens.count >= 3 ? numericTokens[2] : numericTokens[1]
+                if total1k > 1024 * 10 { // at least 10MB to avoid false matches
+                    storage.totalBytes = total1k * 1024
+                    storage.freeBytes = free1k * 1024
+                    break
+                }
             }
         }
+        return storage
+    }
 
-        return QuickDetails(
-            osVersion: os.isEmpty ? "Android" : "Android \(os)",
-            batteryLevel: level,
-            isCharging: charging,
-            batteryTemp: temp,
-            storage: storage
-        )
+    private func extractKilobytes(from line: String) -> Int64? {
+        let parts = line.split(whereSeparator: \.isWhitespace)
+        for part in parts {
+            if let num = Int64(part) {
+                return num
+            }
+        }
+        return nil
     }
 
     /// List directory contents
     public func listDirectory(serial: String, path: String) async throws -> [DeviceFile] {
         let cleanPath = path.isEmpty ? "/sdcard" : path
-        let rawOutput = try await executeAdb(["-s", serial, "shell", "ls", "-laL", cleanPath])
+        let res = try await executeAdbDetailed(["-s", serial, "shell", "ls", "-laL", cleanPath])
+        if res.exitCode != 0 {
+            let message = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw NSError(
+                domain: "ADBManager",
+                code: Int(res.exitCode),
+                userInfo: [NSLocalizedDescriptionKey: message.isEmpty ? "Could not open \(cleanPath)" : message]
+            )
+        }
+        let rawOutput = res.stdout
         var files: [DeviceFile] = []
 
         let lines = rawOutput.components(separatedBy: .newlines)
@@ -417,12 +822,18 @@ public final class ADBManager: @unchecked Sendable {
 
             let fullPath = cleanPath.hasSuffix("/") ? "\(cleanPath)\(filename)" : "\(cleanPath)/\(filename)"
 
+            var fileDate: Date? = nil
+            if tokens.count >= 7 {
+                let dateStr = "\(tokens[5]) \(tokens[6])"
+                fileDate = Self.parseLsDate(dateStr)
+            }
+
             let file = DeviceFile(
                 name: filename,
                 path: fullPath,
                 isDirectory: isDir,
                 sizeBytes: size,
-                modifiedDate: Date(),
+                modifiedDate: fileDate,
                 permissions: permissions
             )
             files.append(file)
@@ -438,7 +849,7 @@ public final class ADBManager: @unchecked Sendable {
 
     /// Query the size of a remote file or folder in bytes using du -sk
     public func getRemotePathSize(serial: String, path: String) async -> Int64 {
-        let quoted = "'\(path.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let quoted = ShellQuoting.quote(path)
         guard let output = try? await executeAdb(["-s", serial, "shell", "du", "-sk", quoted]) else {
             return 0
         }
@@ -450,7 +861,7 @@ public final class ADBManager: @unchecked Sendable {
         return 0
     }
 
-    /// Cancels currently running transfer process
+    /// Cancels the currently running legacy transfer process.
     public func cancelActiveTransfer() {
         activeProcessHolder.terminate()
     }
@@ -461,6 +872,8 @@ public final class ADBManager: @unchecked Sendable {
         remotePath: String,
         localURL: URL,
         totalBytes: Int64,
+        isDirectory: Bool = false,
+        cancellation: TransferCancellationToken? = nil,
         onProgress: @escaping @Sendable (FileTransferProgress) -> Void
     ) async throws {
         try await withTaskCancellationHandler {
@@ -469,10 +882,16 @@ public final class ADBManager: @unchecked Sendable {
                 direction: .download,
                 localURL: localURL,
                 totalBytes: totalBytes,
+                isDirectory: isDirectory,
+                cancellation: cancellation,
                 onProgress: onProgress
             )
         } onCancel: {
-            self.cancelActiveTransfer()
+            if let cancellation {
+                cancellation.cancel()
+            } else {
+                self.cancelActiveTransfer()
+            }
         }
     }
 
@@ -482,6 +901,8 @@ public final class ADBManager: @unchecked Sendable {
         localURL: URL,
         remotePath: String,
         totalBytes: Int64,
+        isDirectory: Bool = false,
+        cancellation: TransferCancellationToken? = nil,
         onProgress: @escaping @Sendable (FileTransferProgress) -> Void
     ) async throws {
         try await withTaskCancellationHandler {
@@ -490,10 +911,16 @@ public final class ADBManager: @unchecked Sendable {
                 direction: .upload,
                 localURL: localURL,
                 totalBytes: totalBytes,
+                isDirectory: isDirectory,
+                cancellation: cancellation,
                 onProgress: onProgress
             )
         } onCancel: {
-            self.cancelActiveTransfer()
+            if let cancellation {
+                cancellation.cancel()
+            } else {
+                self.cancelActiveTransfer()
+            }
         }
     }
 
@@ -514,6 +941,8 @@ public final class ADBManager: @unchecked Sendable {
         direction: TransferDirection,
         localURL: URL,
         totalBytes: Int64,
+        isDirectory: Bool,
+        cancellation: TransferCancellationToken?,
         onProgress: @escaping @Sendable (FileTransferProgress) -> Void
     ) async throws {
         guard let adb = resolveAdbPath() else {
@@ -533,6 +962,8 @@ public final class ADBManager: @unchecked Sendable {
                 direction: direction,
                 localURL: localURL,
                 totalBytes: totalBytes,
+                isDirectory: isDirectory,
+                cancellation: cancellation,
                 onProgress: onProgress
             )
             return
@@ -548,10 +979,18 @@ public final class ADBManager: @unchecked Sendable {
         env["TERM"] = "xterm-256color"
         proc.environment = env
 
-        activeProcessHolder.set(proc)
+        if let cancellation {
+            cancellation.bind(proc)
+        } else {
+            activeProcessHolder.set(proc)
+        }
 
         defer {
-            activeProcessHolder.set(nil)
+            if let cancellation {
+                cancellation.bind(nil)
+            } else {
+                activeProcessHolder.set(nil)
+            }
             close(master)
         }
 
@@ -579,6 +1018,11 @@ public final class ADBManager: @unchecked Sendable {
             var lastReportedPct: Double
             var finalSpeed: Double
             var finalBytes: Int64
+            // Directory upload accounting (per-file percentages weighted by file size).
+            var completedFileBytes: Int64
+            var completedFileCount: Int
+            var currentFileName: String?
+            var currentFileTotalBytes: Int64
         }
 
         let transferLock = OSAllocatedUnfairLock(initialState: PTYState(
@@ -587,7 +1031,11 @@ public final class ADBManager: @unchecked Sendable {
             lastReportedBytes: 0,
             lastReportedPct: 0.0,
             finalSpeed: 0,
-            finalBytes: 0
+            finalBytes: 0,
+            completedFileBytes: 0,
+            completedFileCount: 0,
+            currentFileName: nil,
+            currentFileTotalBytes: 0
         ))
 
         func computeSpeed(currentBytes: Int64) -> (speed: Double, eta: TimeInterval?) {
@@ -617,39 +1065,48 @@ public final class ADBManager: @unchecked Sendable {
             }
         }
 
-        // If downloading a directory, avoid stat() on directory inode which reports ~128 bytes
-        var isLocalDir: ObjCBool = false
-        _ = FileManager.default.fileExists(atPath: localURL.path, isDirectory: &isLocalDir)
-        let isDirectoryDownload = isPull && (isLocalDir.boolValue || localURL.pathExtension.isEmpty)
+        // Directory uploads report a percentage per file, so the local file sizes
+        // are used to turn those per-file percentages into real overall bytes.
+        let localFiles = Self.localFileSizes(at: localURL)
+        let uploadFileSizes = isDirectory && !isPull ? localFiles.sizes : [:]
+        let uploadFileCount = isDirectory && !isPull ? localFiles.count : 0
 
         let fileMonitorTimer: DispatchSourceTimer?
-        if isPull && !isDirectoryDownload {
+        if isPull {
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
-            timer.schedule(deadline: .now() + .milliseconds(60), repeating: .milliseconds(60))
+            timer.schedule(
+                deadline: .now() + .milliseconds(isDirectory ? 350 : 60),
+                repeating: .milliseconds(isDirectory ? 350 : 60)
+            )
             timer.setEventHandler {
-                let path = localURL.path
-                var st = stat()
-                if stat(path, &st) == 0 {
-                    let currentSize = st.st_size
-                    let update = transferLock.withLock { s -> (shouldReport: Bool, pct: Double?, total: Int64) in
-                        guard currentSize > s.lastReportedBytes else { return (false, nil, 0) }
-                        s.lastReportedBytes = currentSize
-                        let rawPct = s.knownTotalBytes > 0 ? (Double(currentSize) / Double(s.knownTotalBytes)) * 100.0 : 0.0
-                        let pct = s.knownTotalBytes > 0 ? min(100.0, max(s.lastReportedPct, rawPct)) : nil
-                        if let p = pct { s.lastReportedPct = max(s.lastReportedPct, p) }
-                        return (true, pct, s.knownTotalBytes)
-                    }
+                let currentSize: Int64
+                if isDirectory {
+                    // Sum the destination tree so a folder transfer reports real
+                    // overall bytes instead of the current single file's percent.
+                    currentSize = Self.directorySize(at: localURL)
+                } else {
+                    var st = stat()
+                    guard stat(localURL.path, &st) == 0 else { return }
+                    currentSize = st.st_size
+                }
+                let update = transferLock.withLock { s -> (shouldReport: Bool, pct: Double?, total: Int64) in
+                    guard currentSize > s.lastReportedBytes else { return (false, nil, 0) }
+                    s.lastReportedBytes = currentSize
+                    let rawPct = s.knownTotalBytes > 0 ? (Double(currentSize) / Double(s.knownTotalBytes)) * 100.0 : 0.0
+                    let pct = s.knownTotalBytes > 0 ? min(100.0, max(s.lastReportedPct, rawPct)) : nil
+                    if let p = pct { s.lastReportedPct = max(s.lastReportedPct, p) }
+                    return (true, pct, s.knownTotalBytes)
+                }
 
-                    if update.shouldReport {
-                        let (speed, eta) = computeSpeed(currentBytes: currentSize)
-                        onProgress(FileTransferProgress(
-                            percentage: update.pct,
-                            transferredBytes: currentSize,
-                            totalBytes: update.total,
-                            speedBytesPerSec: speed,
-                            etaSeconds: eta
-                        ))
-                    }
+                if update.shouldReport {
+                    let (speed, eta) = computeSpeed(currentBytes: currentSize)
+                    onProgress(FileTransferProgress(
+                        percentage: update.pct,
+                        transferredBytes: currentSize,
+                        totalBytes: update.total,
+                        speedBytesPerSec: speed,
+                        etaSeconds: eta
+                    ))
                 }
             }
             timer.resume()
@@ -698,13 +1155,69 @@ public final class ADBManager: @unchecked Sendable {
                         let pctStr = (clean as NSString).substring(with: match.range(at: 1))
                         let rawPct = Double(pctStr) ?? 0.0
 
-                        var currentSubfile: String? = nil
+                        let currentSubfile: String?
                         if match.range(at: 2).location != NSNotFound {
                             let rawSub = (clean as NSString).substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespaces)
                             currentSubfile = URL(fileURLWithPath: rawSub).lastPathComponent
+                        } else {
+                            currentSubfile = nil
+                        }
+
+                        if isDirectory && isPull {
+                            // Folder downloads report a percentage for the current
+                            // file only. The destination-tree timer owns overall
+                            // progress, so just surface the current file name.
+                            let snapshot = transferLock.withLock { s in
+                                (bytes: s.lastReportedBytes, pct: s.lastReportedPct)
+                            }
+                            let (speed, eta) = computeSpeed(currentBytes: snapshot.bytes)
+                            onProgress(FileTransferProgress(
+                                percentage: snapshot.pct > 0 ? snapshot.pct : nil,
+                                transferredBytes: snapshot.bytes,
+                                totalBytes: totalBytes,
+                                speedBytesPerSec: speed,
+                                currentSubfile: currentSubfile,
+                                etaSeconds: eta
+                            ))
+                            continue
                         }
 
                         let update = transferLock.withLock { s -> (currentTransferred: Int64, effectivePct: Double, total: Int64) in
+                            if isDirectory && !isPull {
+                                // adb reports a percentage for the current file only.
+                                // Convert that into overall folder progress by adding
+                                // the sizes of already finished files.
+                                if currentSubfile != s.currentFileName {
+                                    if s.currentFileName != nil {
+                                        s.completedFileBytes += s.currentFileTotalBytes
+                                        s.completedFileCount += 1
+                                    }
+                                    s.currentFileName = currentSubfile
+                                    s.currentFileTotalBytes = currentSubfile.flatMap { uploadFileSizes[$0] } ?? 0
+                                }
+
+                                let currentFileBytes = Int64((Double(s.currentFileTotalBytes) * (rawPct / 100.0)).rounded())
+                                var transferred = s.completedFileBytes + currentFileBytes
+                                if s.knownTotalBytes > 0 {
+                                    transferred = min(s.knownTotalBytes, transferred)
+                                }
+
+                                var computedPct: Double
+                                if s.knownTotalBytes > 0 {
+                                    computedPct = (Double(transferred) / Double(s.knownTotalBytes)) * 100.0
+                                } else if uploadFileCount > 0 {
+                                    let filesDone = Double(s.completedFileCount) + (rawPct / 100.0)
+                                    computedPct = (filesDone / Double(uploadFileCount)) * 100.0
+                                } else {
+                                    computedPct = rawPct
+                                }
+
+                                let effectivePct = min(100.0, max(s.lastReportedPct, computedPct))
+                                s.lastReportedPct = effectivePct
+                                s.lastReportedBytes = max(s.lastReportedBytes, transferred)
+                                return (s.lastReportedBytes, effectivePct, s.knownTotalBytes)
+                            }
+
                             let transferredFromPct = (s.knownTotalBytes > 0) ? Int64((Double(s.knownTotalBytes) * (rawPct / 100.0)).rounded()) : 0
                             let currentTransferred = max(s.lastReportedBytes, transferredFromPct)
                             s.lastReportedBytes = currentTransferred
@@ -757,7 +1270,9 @@ public final class ADBManager: @unchecked Sendable {
 
         fileMonitorTimer?.cancel()
 
-        if Task.isCancelled || activeProcessHolder.wasCancelled || proc.terminationStatus == 15 {
+        if Task.isCancelled
+            || (cancellation?.wasCancelled ?? activeProcessHolder.wasCancelled)
+            || proc.terminationStatus == 15 {
             throw CancellationError()
         }
 
@@ -772,7 +1287,7 @@ public final class ADBManager: @unchecked Sendable {
         }
 
         let summary = transferLock.withLock { s -> (total: Int64, speed: Double) in
-            let total = s.knownTotalBytes > 0 ? s.knownTotalBytes : s.finalBytes
+            let total = s.knownTotalBytes > 0 ? s.knownTotalBytes : max(s.finalBytes, s.lastReportedBytes)
             let speed = s.finalSpeed > 0 ? s.finalSpeed : (Double(total) / max(0.1, Date().timeIntervalSince(startTime)))
             return (total, speed)
         }
@@ -787,12 +1302,51 @@ public final class ADBManager: @unchecked Sendable {
         ))
     }
 
+    /// Sums the bytes of every regular file inside a local directory. Used to
+    /// report true overall progress for folder downloads.
+    static func directorySize(at url: URL) -> Int64 {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: Int64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { continue }
+            total += Int64(values.fileSize ?? 0)
+        }
+        return total
+    }
+
+    /// Maps each file name inside a local directory to its byte size.
+    static func localFileSizes(at url: URL) -> (sizes: [String: Int64], count: Int) {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        guard let enumerator = FileManager.default.enumerator(
+            at: url,
+            includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles]
+        ) else { return ([:], 0) }
+        var sizes: [String: Int64] = [:]
+        var count = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: keys),
+                  values.isRegularFile == true else { continue }
+            sizes[fileURL.lastPathComponent] = Int64(values.fileSize ?? 0)
+            count += 1
+        }
+        return (sizes, count)
+    }
+
     private func runTransferFallback(
         adb: String,
         arguments: [String],
         direction: TransferDirection,
         localURL: URL,
         totalBytes: Int64,
+        isDirectory: Bool,
+        cancellation: TransferCancellationToken?,
         onProgress: @escaping @Sendable (FileTransferProgress) -> Void
     ) async throws {
         let process = Process()
@@ -804,10 +1358,18 @@ public final class ADBManager: @unchecked Sendable {
         process.standardOutput = pipe
         process.standardError = errPipe
 
-        activeProcessHolder.set(process)
+        if let cancellation {
+            cancellation.bind(process)
+        } else {
+            activeProcessHolder.set(process)
+        }
 
         defer {
-            activeProcessHolder.set(nil)
+            if let cancellation {
+                cancellation.bind(nil)
+            } else {
+                activeProcessHolder.set(nil)
+            }
         }
 
         let startTime = Date()
@@ -819,23 +1381,27 @@ public final class ADBManager: @unchecked Sendable {
             let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInitiated))
             timer.schedule(deadline: .now() + .milliseconds(80), repeating: .milliseconds(80))
             timer.setEventHandler {
-                var st = stat()
-                if stat(localURL.path, &st) == 0 {
-                    let current = st.st_size
-                    if current > lastBytes {
-                        lastBytes = current
-                        let elapsed = max(0.05, Date().timeIntervalSince(startTime))
-                        let speed = Double(current) / elapsed
-                        let eta = (totalBytes > current && speed > 0) ? Double(totalBytes - current) / speed : nil
-                        let pct = totalBytes > 0 ? min(100.0, (Double(current) / Double(totalBytes)) * 100.0) : nil
-                        onProgress(FileTransferProgress(
-                            percentage: pct,
-                            transferredBytes: current,
-                            totalBytes: totalBytes,
-                            speedBytesPerSec: speed,
-                            etaSeconds: eta
-                        ))
-                    }
+                let current: Int64
+                if isDirectory {
+                    current = Self.directorySize(at: localURL)
+                } else {
+                    var st = stat()
+                    guard stat(localURL.path, &st) == 0 else { return }
+                    current = st.st_size
+                }
+                if current > lastBytes {
+                    lastBytes = current
+                    let elapsed = max(0.05, Date().timeIntervalSince(startTime))
+                    let speed = Double(current) / elapsed
+                    let eta = (totalBytes > current && speed > 0) ? Double(totalBytes - current) / speed : nil
+                    let pct = totalBytes > 0 ? min(100.0, (Double(current) / Double(totalBytes)) * 100.0) : nil
+                    onProgress(FileTransferProgress(
+                        percentage: pct,
+                        transferredBytes: current,
+                        totalBytes: totalBytes,
+                        speedBytesPerSec: speed,
+                        etaSeconds: eta
+                    ))
                 }
             }
             timer.resume()
@@ -863,7 +1429,9 @@ public final class ADBManager: @unchecked Sendable {
 
         fileTimer?.cancel()
 
-        if Task.isCancelled || activeProcessHolder.wasCancelled || process.terminationStatus == 15 {
+        if Task.isCancelled
+            || (cancellation?.wasCancelled ?? activeProcessHolder.wasCancelled)
+            || process.terminationStatus == 15 {
             throw CancellationError()
         }
 
@@ -876,12 +1444,14 @@ public final class ADBManager: @unchecked Sendable {
             )
         }
 
+        let finalBytes = isDirectory ? Self.directorySize(at: localURL) : totalBytes
+        let reportedTotal = totalBytes > 0 ? totalBytes : finalBytes
         let elapsed = max(0.1, Date().timeIntervalSince(startTime))
-        let finalSpeed = Double(totalBytes) / elapsed
+        let finalSpeed = Double(reportedTotal) / elapsed
         onProgress(FileTransferProgress(
             percentage: 100.0,
-            transferredBytes: totalBytes,
-            totalBytes: totalBytes,
+            transferredBytes: reportedTotal,
+            totalBytes: reportedTotal,
             speedBytesPerSec: finalSpeed,
             etaSeconds: 0
         ))
@@ -889,8 +1459,8 @@ public final class ADBManager: @unchecked Sendable {
 
     /// Delete file or directory on device
     public func delete(serial: String, remotePath: String) async throws {
-        let quoted = "'\(remotePath.replacingOccurrences(of: "'", with: "'\\''"))'"
-        _ = try await executeAdb(["-s", serial, "shell", "rm", "-rf", quoted])
+        let quoted = ShellQuoting.quote(remotePath)
+        try await executeAdbChecked(["-s", serial, "shell", "rm", "-rf", quoted], action: "Delete")
     }
 
     /// Delete multiple files or directories on device in batches
@@ -899,33 +1469,36 @@ public final class ADBManager: @unchecked Sendable {
         let chunkSize = 50
         for chunk in stride(from: 0, to: remotePaths.count, by: chunkSize) {
             let slice = Array(remotePaths[chunk..<min(chunk + chunkSize, remotePaths.count)])
-            let quotedSlice = slice.map { "'\($0.replacingOccurrences(of: "'", with: "'\\''"))'" }
+            let quotedSlice = slice.map { ShellQuoting.quote($0) }
             var args = ["-s", serial, "shell", "rm", "-rf"]
             args.append(contentsOf: quotedSlice)
-            _ = try await executeAdb(args)
+            try await executeAdbChecked(args, action: "Delete")
         }
     }
 
     /// Create new folder
     public func createDirectory(serial: String, remotePath: String) async throws {
-        let quoted = "'\(remotePath.replacingOccurrences(of: "'", with: "'\\''"))'"
-        _ = try await executeAdb(["-s", serial, "shell", "mkdir", "-p", quoted])
+        let quoted = ShellQuoting.quote(remotePath)
+        try await executeAdbChecked(["-s", serial, "shell", "mkdir", "-p", quoted], action: "Create folder")
     }
 
     /// Rename or move file / directory on device
     public func renamePath(serial: String, oldPath: String, newName: String) async throws {
         let parent = (oldPath as NSString).deletingLastPathComponent
         let cleanNewName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanNewName.isEmpty, !cleanNewName.contains("/") else {
+        let invalidCharacters = CharacterSet.controlCharacters
+        guard !cleanNewName.isEmpty,
+              !cleanNewName.contains("/"),
+              cleanNewName != ".",
+              cleanNewName != "..",
+              cleanNewName.rangeOfCharacter(from: invalidCharacters) == nil else {
             throw NSError(domain: "ADBManager", code: 400, userInfo: [NSLocalizedDescriptionKey: "Invalid file name."])
         }
         let newPath = parent == "/" ? "/\(cleanNewName)" : "\(parent)/\(cleanNewName)"
-        let quotedOld = "'\(oldPath.replacingOccurrences(of: "'", with: "'\\''"))'"
-        let quotedNew = "'\(newPath.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let quotedOld = ShellQuoting.quote(oldPath)
+        let quotedNew = ShellQuoting.quote(newPath)
         let res = try await executeAdbDetailed(["-s", serial, "shell", "mv", quotedOld, quotedNew])
-        if res.exitCode != 0 {
-            throw NSError(domain: "ADBManager", code: Int(res.exitCode), userInfo: [NSLocalizedDescriptionKey: res.combinedOutput])
-        }
+        try Self.throwIfFailed(res, action: "Rename")
     }
 
     /// Deep search across Android storage
@@ -933,7 +1506,7 @@ public final class ADBManager: @unchecked Sendable {
         let cleanQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanQuery.isEmpty else { return [] }
         let target = basePath.isEmpty ? "/sdcard" : basePath
-        let quotedTarget = "'\(target.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let quotedTarget = ShellQuoting.quote(target)
         let safeQuery = cleanQuery.replacingOccurrences(of: "'", with: "")
 
         let script = """
@@ -981,7 +1554,7 @@ public final class ADBManager: @unchecked Sendable {
     /// Scan and fetch media files (photos, videos) from device storage
     public func fetchMediaFiles(serial: String, source: MediaSource) async throws -> [PhotoItem] {
         let searchRoots = source.searchPaths
-        let quotedDirs = searchRoots.map { "'\($0.replacingOccurrences(of: "'", with: "'\\''"))'" }.joined(separator: " ")
+        let quotedDirs = searchRoots.map { ShellQuoting.quote($0) }.joined(separator: " ")
 
         let script = """
         for dir in \(quotedDirs); do
@@ -1043,7 +1616,7 @@ public final class ADBManager: @unchecked Sendable {
 
     /// Fetch raw bytes for a media file (for thumbnail rendering)
     public func fetchMediaThumbnailData(serial: String, remotePath: String) async throws -> Data {
-        let quoted = "'\(remotePath.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let quoted = ShellQuoting.quote(remotePath)
         return try await executeAdbBinary(["-s", serial, "exec-out", "cat", quoted])
     }
 
@@ -1111,7 +1684,7 @@ public final class ADBManager: @unchecked Sendable {
 
     /// Install APK located directly on device storage
     public func installApkOnDevice(serial: String, remotePath: String) async throws -> String {
-        let quoted = "'\(remotePath.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let quoted = ShellQuoting.quote(remotePath)
         let res = try await executeAdbDetailed(["-s", serial, "shell", "pm", "install", "-r", "-d", "-t", quoted])
         let output = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -1153,8 +1726,8 @@ public final class ADBManager: @unchecked Sendable {
         async let rawList = executeAdb(args)
         async let disabledRaw = executeAdb(["-s", serial, "shell", "pm", "list", "packages", "-d"])
 
-        let output = (try? await rawList) ?? ""
-        let disabledOutput = (try? await disabledRaw) ?? ""
+        let output = try await rawList
+        let disabledOutput = try await disabledRaw
 
         var disabledSet = Set<String>()
         for dLine in disabledOutput.components(separatedBy: .newlines) {
@@ -1194,27 +1767,30 @@ public final class ADBManager: @unchecked Sendable {
     /// Launch app on phone screen
     @discardableResult
     public func launchApp(serial: String, packageName: String) async throws -> String {
-        return try await executeAdb(["-s", serial, "shell", "monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1"])
+        return try await executeAdbChecked(
+            ["-s", serial, "shell", "monkey", "-p", packageName, "-c", "android.intent.category.LAUNCHER", "1"],
+            action: "Launch app"
+        )
     }
 
     /// Force stop application
     public func forceStopApp(serial: String, packageName: String) async throws {
-        _ = try await executeAdb(["-s", serial, "shell", "am", "force-stop", packageName])
+        try await executeAdbChecked(["-s", serial, "shell", "am", "force-stop", packageName], action: "Force stop app")
     }
 
     /// Clear application data / cache
     @discardableResult
     public func clearAppData(serial: String, packageName: String) async throws -> String {
-        return try await executeAdb(["-s", serial, "shell", "pm", "clear", packageName])
+        return try await executeAdbChecked(["-s", serial, "shell", "pm", "clear", packageName], action: "Clear app data")
     }
 
     /// Enable or disable app (freeze/unfreeze)
     @discardableResult
     public func setAppEnabled(serial: String, packageName: String, enable: Bool) async throws -> String {
         if enable {
-            return try await executeAdb(["-s", serial, "shell", "pm", "enable", packageName])
+            return try await executeAdbChecked(["-s", serial, "shell", "pm", "enable", packageName], action: "Enable app")
         } else {
-            return try await executeAdb(["-s", serial, "shell", "pm", "disable-user", "--user", "0", packageName])
+            return try await executeAdbChecked(["-s", serial, "shell", "pm", "disable-user", "--user", "0", packageName], action: "Disable app")
         }
     }
 
@@ -1272,7 +1848,7 @@ public final class ADBManager: @unchecked Sendable {
     /// Scans directory breakdown with percentage calculation (folders only)
     public func scanDirectoryBreakdown(serial: String, path: String) async throws -> [StorageFolderItem] {
         let cleanPath = path.isEmpty ? "/sdcard" : path
-        let quoted = "'\(cleanPath.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let quoted = ShellQuoting.quote(cleanPath)
         // Resolve symlink so toybox du properly scans internal storage and filter directories only
         let script = """
         target=\(quoted)
@@ -1317,7 +1893,7 @@ public final class ADBManager: @unchecked Sendable {
     /// Scans largest files on device (> minMB threshold) up to depth 7
     public func scanLargeFiles(serial: String, path: String, minMB: Int) async throws -> [StorageLargeFile] {
         let cleanPath = path.isEmpty ? "/sdcard" : path
-        let quoted = "'\(cleanPath.replacingOccurrences(of: "'", with: "'\\''"))'"
+        let quoted = ShellQuoting.quote(cleanPath)
         let script = """
         target=\(quoted)
         if [ -L "$target" ]; then
@@ -1368,6 +1944,11 @@ public final class ADBManager: @unchecked Sendable {
     /// Connect via Wi-Fi ADB
     public func connectWireless(host: String, port: Int) async throws -> String {
         return try await executeAdb(["connect", "\(host):\(port)"])
+    }
+
+    /// Disconnect a wireless ADB device
+    public func disconnectWireless(host: String, port: Int) async throws -> String {
+        return try await executeAdb(["disconnect", "\(host):\(port)"])
     }
 
     // MARK: - Device Screenshots & Tools
@@ -1426,19 +2007,21 @@ public final class ADBManager: @unchecked Sendable {
     /// Reboots the connected Android device
     @discardableResult
     public func rebootDevice(serial: String, mode: RebootMode) async throws -> String {
+        let args: [String]
         switch mode {
         case .normal:
-            return try await executeAdb(["-s", serial, "reboot"])
+            args = ["-s", serial, "reboot"]
         case .recovery:
-            return try await executeAdb(["-s", serial, "reboot", "recovery"])
+            args = ["-s", serial, "reboot", "recovery"]
         case .bootloader:
-            return try await executeAdb(["-s", serial, "reboot", "bootloader"])
+            args = ["-s", serial, "reboot", "bootloader"]
         }
+        return try await executeAdbChecked(args, action: "Reboot")
     }
 
     /// Sends a hardware keyevent to the device
     public func sendKeyEvent(serial: String, keyCode: Int) async throws {
-        _ = try await executeAdb(["-s", serial, "shell", "input", "keyevent", "\(keyCode)"])
+        try await executeAdbChecked(["-s", serial, "shell", "input", "keyevent", "\(keyCode)"], action: "Send key event")
     }
 
     /// Toggles screen lock/wake (KEYCODE_POWER = 26)
@@ -1543,6 +2126,21 @@ public final class ADBManager: @unchecked Sendable {
         _ = try? await executeAdb(["-s", session.serial, "shell", "rm", "-f", session.remotePath])
     }
 
+    /// Stops recording without saving and removes the temporary file from the phone.
+    public func discardScreenRecording(session: ScreenRecordingSession) async {
+        if session.process.isRunning {
+            kill(session.process.processIdentifier, SIGINT)
+            for _ in 0..<30 {
+                if !session.process.isRunning { break }
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if session.process.isRunning {
+                session.process.terminate()
+            }
+        }
+        _ = try? await executeAdb(["-s", session.serial, "shell", "rm", "-f", session.remotePath])
+    }
+
     // MARK: - APK Helpers
 
     /// Resolves full device path of an installed package
@@ -1559,28 +2157,60 @@ public final class ADBManager: @unchecked Sendable {
 
     // MARK: - Screen Mirroring (scrcpy)
 
-    /// Discovers scrcpy binary on macOS
+    /// Discovers scrcpy binary on macOS. The result is cached so the UI can ask
+    /// repeatedly without spawning a `which` process each time.
     public func resolveScrcpyPath() -> String? {
+        let cached: (didResolve: Bool, path: String?) = scrcpyLock.withLock {
+            (didResolveScrcpy, cachedScrcpyPath)
+        }
+        if cached.didResolve {
+            if let path = cached.path, FileManager.default.isExecutableFile(atPath: path) {
+                return path
+            }
+            return nil
+        }
+
         let possiblePaths = [
             "/opt/homebrew/bin/scrcpy",
             "/usr/local/bin/scrcpy",
             "/opt/local/bin/scrcpy",
             "/usr/bin/scrcpy"
         ]
-        for path in possiblePaths {
-            if FileManager.default.isExecutableFile(atPath: path) {
-                return path
+        for path in possiblePaths where FileManager.default.isExecutableFile(atPath: path) {
+            scrcpyLock.withLock {
+                cachedScrcpyPath = path
+                didResolveScrcpy = true
             }
+            return path
         }
         let shellCheck = runProcess(executable: "/usr/bin/which", arguments: ["scrcpy"]).trimmingCharacters(in: .whitespacesAndNewlines)
-        if !shellCheck.isEmpty && FileManager.default.isExecutableFile(atPath: shellCheck) {
-            return shellCheck
+        let resolved = (!shellCheck.isEmpty && FileManager.default.isExecutableFile(atPath: shellCheck)) ? shellCheck : nil
+        scrcpyLock.withLock {
+            cachedScrcpyPath = resolved
+            didResolveScrcpy = true
         }
-        return nil
+        return resolved
+    }
+
+    /// Async wrapper so checking for scrcpy never blocks the main thread.
+    public func checkScrcpyAvailability() async -> Bool {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: self.resolveScrcpyPath() != nil)
+            }
+        }
     }
 
     public var isScrcpyAvailable: Bool {
         resolveScrcpyPath() != nil
+    }
+
+    /// Clears the cached scrcpy lookup so the user can retry after installing it.
+    public func resetScrcpyCache() {
+        scrcpyLock.withLock {
+            cachedScrcpyPath = nil
+            didResolveScrcpy = false
+        }
     }
 
     /// Launch Screen Mirroring via scrcpy
@@ -1606,13 +2236,14 @@ public final class ADBManager: @unchecked Sendable {
     // MARK: - Multi-Storage Volume Detection
 
     /// Detects all storage volumes mounted on the device (Internal storage, MicroSD cards, OTG USB drives)
-    public func fetchStorageVolumes(serial: String) async -> [StorageVolume] {
+    public func fetchStorageVolumes(serial: String) async throws -> [StorageVolume] {
         var volumes: [StorageVolume] = []
 
         // 1. Internal Storage (/sdcard)
         var internalTotal: Int64 = 0
         var internalFree: Int64 = 0
-        if let dfOut = try? await executeAdb(["-s", serial, "shell", "df", "/sdcard"]) {
+        do {
+            let dfOut = try await executeAdb(["-s", serial, "shell", "df", "/sdcard"])
             let dfLines = dfOut.components(separatedBy: .newlines)
             if dfLines.count > 1 {
                 let parts = dfLines[1].split(whereSeparator: \.isWhitespace)
@@ -1621,6 +2252,13 @@ public final class ADBManager: @unchecked Sendable {
                     internalFree = (Int64(parts[3]) ?? 0) * 1024
                 }
             }
+        } catch {
+            logger.error("Could not read internal storage for \(serial, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            throw NSError(
+                domain: "ADBManager",
+                code: 500,
+                userInfo: [NSLocalizedDescriptionKey: "Could not read storage information from the phone. Reconnect the device and try again."]
+            )
         }
         volumes.append(StorageVolume(
             path: "/sdcard",
@@ -1640,7 +2278,8 @@ public final class ADBManager: @unchecked Sendable {
             fi
         done
         """
-        if let extraDirs = try? await executeAdb(["-s", serial, "shell", "sh", "-c", checkScript]) {
+        do {
+            let extraDirs = try await executeAdb(["-s", serial, "shell", "sh", "-c", checkScript])
             let lines = extraDirs.components(separatedBy: .newlines)
             for line in lines {
                 let p = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1659,6 +2298,8 @@ public final class ADBManager: @unchecked Sendable {
                             volFree = (Int64(parts[3]) ?? 0) * 1024
                         }
                     }
+                } else {
+                    logger.warning("Could not read free space for \(p, privacy: .public)")
                 }
 
                 let label = volName.contains("-") ? "SD Card (\(volName))" : "External Storage (\(volName))"
@@ -1670,6 +2311,9 @@ public final class ADBManager: @unchecked Sendable {
                     freeBytes: volFree
                 ))
             }
+        } catch {
+            // External storage is optional; internal storage is still usable.
+            logger.warning("Could not enumerate external storage: \(error.localizedDescription, privacy: .public)")
         }
 
         return volumes
@@ -1692,23 +2336,28 @@ public final class ADBManager: @unchecked Sendable {
                 let filename = (src as NSString).lastPathComponent
                 let ext = (filename as NSString).pathExtension
                 let base = (filename as NSString).deletingPathExtension
-                let copyName = ext.isEmpty ? "\(base)_copy" : "\(base)_copy.\(ext)"
-                targetPath = normalizedDest + copyName
+                var counter = 1
+                repeat {
+                    let suffix = counter == 1 ? "_copy" : "_copy \(counter)"
+                    let copyName = ext.isEmpty ? "\(base)\(suffix)" : "\(base)\(suffix).\(ext)"
+                    targetPath = normalizedDest + copyName
+                    counter += 1
+                } while await remotePathExists(serial: serial, path: targetPath) && counter <= 100
             }
 
-            let quotedSrc = "'\(src.replacingOccurrences(of: "'", with: "'\\''"))'"
-            let quotedTarget = "'\(targetPath.replacingOccurrences(of: "'", with: "'\\''"))'"
+            let quotedSrc = ShellQuoting.quote(src)
+            let quotedTarget = ShellQuoting.quote(targetPath)
             let cmd = "cp -r \(quotedSrc) \(quotedTarget)"
             let res = try await executeAdbDetailed(["-s", serial, "shell", cmd])
-            if res.exitCode != 0 {
-                let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw NSError(
-                    domain: "ADBManager",
-                    code: Int(res.exitCode),
-                    userInfo: [NSLocalizedDescriptionKey: err.isEmpty ? "Failed to copy \(src)" : err]
-                )
-            }
+            try Self.throwIfFailed(res, action: "Copy \(src)")
         }
+    }
+
+    private func remotePathExists(serial: String, path: String) async -> Bool {
+        guard let res = try? await executeAdbDetailed(["-s", serial, "shell", "ls", "-d", ShellQuoting.quote(path)]) else {
+            return false
+        }
+        return res.exitCode == 0
     }
 
     /// Moves files or folders directly on Android device storage
@@ -1725,18 +2374,11 @@ public final class ADBManager: @unchecked Sendable {
                 continue
             }
 
-            let quotedSrc = "'\(src.replacingOccurrences(of: "'", with: "'\\''"))'"
-            let quotedTarget = "'\(normalizedDest.replacingOccurrences(of: "'", with: "'\\''"))'"
+            let quotedSrc = ShellQuoting.quote(src)
+            let quotedTarget = ShellQuoting.quote(normalizedDest)
             let cmd = "mv \(quotedSrc) \(quotedTarget)"
             let res = try await executeAdbDetailed(["-s", serial, "shell", cmd])
-            if res.exitCode != 0 {
-                let err = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-                throw NSError(
-                    domain: "ADBManager",
-                    code: Int(res.exitCode),
-                    userInfo: [NSLocalizedDescriptionKey: err.isEmpty ? "Failed to move \(src)" : err]
-                )
-            }
+            try Self.throwIfFailed(res, action: "Move \(src)")
         }
     }
 

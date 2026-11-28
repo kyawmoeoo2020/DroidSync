@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Combine
+import AppKit
 
 public enum NavigationSection: Hashable, Sendable {
     case dashboard
@@ -208,15 +209,26 @@ public final class AppState: ObservableObject {
 
     public func loadStorageVolumes() {
         guard let device = selectedDevice else { return }
-        Task {
-            let volumes = await ADBManager.shared.fetchStorageVolumes(serial: device.id)
-            await MainActor.run {
+        let serial = device.id
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let volumes = try await ADBManager.shared.fetchStorageVolumes(serial: serial)
+                guard self.selectedDevice?.id == serial else { return }
                 self.storageVolumes = volumes
                 if self.selectedVolume == nil || !volumes.contains(where: { $0.path == self.selectedVolume?.path }) {
                     self.selectedVolume = volumes.first
                 }
+                self.lastVolumeRefresh = Date()
+            } catch {
+                guard self.selectedDevice?.id == serial else { return }
+                self.lastErrorMessage = error.localizedDescription
             }
         }
+    }
+
+    public func clearError() {
+        lastErrorMessage = nil
     }
 
     public func switchStorageVolume(_ volume: StorageVolume) {
@@ -226,9 +238,19 @@ public final class AppState: ObservableObject {
 
     // Status / Messages
     @Published public var statusMessage: String = "Ready"
+    /// A user-visible error from any background operation. Views render this as a
+    /// dismissible banner instead of silently failing.
+    @Published public var lastErrorMessage: String?
+    @Published public var adbAvailable: Bool = true
+    @Published public var isRefreshingDevices: Bool = false
 
     private var cancellables = Set<AnyCancellable>()
     private var scanTimer: Timer?
+    private var fileLoadTask: Task<Void, Never>?
+    private var packageLoadTask: Task<Void, Never>?
+    private var fileLoadGeneration = UUID()
+    private var packageLoadGeneration = UUID()
+    private var lastVolumeRefresh = Date.distantPast
 
     public init() {
         startDevicePolling()
@@ -254,27 +276,90 @@ public final class AppState: ObservableObject {
         scanTimer?.invalidate()
         scanTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                self?.refreshDevices()
+                guard let self else { return }
+                // Skip telemetry when the window is hidden to avoid needless USB
+                // traffic and battery drain on the phone.
+                let app = NSApplication.shared
+                guard app.isActive || app.occlusionState.contains(.visible) else { return }
+                self.refreshDevices()
             }
         }
     }
 
     public func refreshDevices() {
-        Task {
-            let devices = await ADBManager.shared.scanDevices()
+        guard !isRefreshingDevices else { return }
+        isRefreshingDevices = true
+
+        Task { [weak self] in
+            guard let self else { return }
+            async let devicesTask = ADBManager.shared.scanDevices()
+            async let adbTask = ADBManager.shared.adbAvailability()
+            let devices = await devicesTask
+            let adbFound = await adbTask
+            self.isRefreshingDevices = false
+            self.adbAvailable = adbFound
             self.connectedDevices = devices
 
-            if self.selectedDevice == nil, let first = devices.first {
-                self.selectedDevice = first
-                self.loadStorageVolumes()
-            } else if let current = self.selectedDevice, !devices.contains(where: { $0.id == current.id }) {
-                self.selectedDevice = devices.first
-                if self.selectedDevice != nil {
-                    self.loadStorageVolumes()
+            let usable = devices.filter { $0.connectionState.isUsable }
+
+            if let current = self.selectedDevice,
+               let updated = usable.first(where: { $0.id == current.id }) {
+                if updated != current {
+                    self.selectedDevice = updated
                 }
-            } else if self.selectedDevice != nil && self.storageVolumes.isEmpty {
+            } else if let current = self.selectedDevice,
+                      !usable.contains(where: { $0.id == current.id }) {
+                if let replacement = usable.first {
+                    self.selectDevice(replacement)
+                } else {
+                    self.selectedDevice = nil
+                    self.storageVolumes = []
+                    self.selectedVolume = nil
+                    self.filesInCurrentDirectory = []
+                    self.installedApps = []
+                    self.installedPackages = []
+                }
+            } else if self.selectedDevice == nil, let first = usable.first {
+                self.selectDevice(first)
+            }
+
+            // Keep free-space numbers current and notice newly inserted SD cards.
+            if self.selectedDevice != nil,
+               Date().timeIntervalSince(self.lastVolumeRefresh) > 15 {
                 self.loadStorageVolumes()
             }
+        }
+    }
+
+    /// Selects a device and resets all per-device state so the UI never shows
+    /// files, apps, or storage belonging to a different phone.
+    public func selectDevice(_ device: Device) {
+        guard device.connectionState.isUsable else {
+            lastErrorMessage = device.connectionState.guidance
+            return
+        }
+        guard selectedDevice?.id != device.id else { return }
+
+        selectedDevice = device
+        filesInCurrentDirectory = []
+        selectedFileIDs.removeAll()
+        lastSelectedFileID = nil
+        installedApps = []
+        installedPackages = []
+        selectedApp = nil
+        storageVolumes = []
+        selectedVolume = nil
+        lastVolumeRefresh = .distantPast
+
+        loadStorageVolumes()
+
+        switch currentSection {
+        case .files, .downloads, .music:
+            loadFiles(at: currentPath)
+        case .apps:
+            loadPackages()
+        default:
+            break
         }
     }
 
@@ -287,40 +372,65 @@ public final class AppState: ObservableObject {
     }
 
     public func loadFiles(at path: String) {
-        guard let device = selectedDevice else { return }
+        guard let device = selectedDevice, device.connectionState.isUsable else { return }
+        let requestedPath = path.isEmpty ? "/sdcard" : path
+
+        fileLoadTask?.cancel()
+        let generation = UUID()
+        fileLoadGeneration = generation
         isLoadingFiles = true
         selectedFileIDs.removeAll()
         lastSelectedFileID = nil
 
-        Task {
+        fileLoadTask = Task { [weak self] in
+            guard let self else { return }
             do {
-                let files = try await ADBManager.shared.listDirectory(serial: device.id, path: path)
+                let files = try await ADBManager.shared.listDirectory(serial: device.id, path: requestedPath)
+                guard !Task.isCancelled, self.fileLoadGeneration == generation else { return }
                 self.filesInCurrentDirectory = files
-                self.currentPath = path
+                self.currentPath = requestedPath
                 self.isLoadingFiles = false
+                self.lastErrorMessage = nil
             } catch {
-                self.statusMessage = "Failed to load directory: \(error.localizedDescription)"
-                self.isLoadingFiles = false
+                guard !Task.isCancelled, self.fileLoadGeneration == generation else { return }
+                if requestedPath != "/sdcard" {
+                    // The selected volume or folder may belong to the previous
+                    // phone. Fall back to internal storage instead of showing an
+                    // empty browser.
+                    self.loadFiles(at: "/sdcard")
+                } else {
+                    self.isLoadingFiles = false
+                    self.lastErrorMessage = "Could not open \(requestedPath): \(error.localizedDescription)"
+                }
             }
         }
     }
 
     public func loadPackages(filter: AppFilterType? = nil) {
-        guard let device = selectedDevice else { return }
+        guard let device = selectedDevice, device.connectionState.isUsable else { return }
         let currentFilter = filter ?? appFilter
         if let f = filter {
             self.appFilter = f
         }
+
+        packageLoadTask?.cancel()
+        let generation = UUID()
+        packageLoadGeneration = generation
         isLoadingPackages = true
 
-        Task {
+        packageLoadTask = Task { [weak self] in
+            guard let self else { return }
             do {
                 let apps = try await ADBManager.shared.listApps(serial: device.id, filter: currentFilter)
+                guard !Task.isCancelled, self.packageLoadGeneration == generation else { return }
                 self.installedApps = apps
                 self.installedPackages = apps.map(\.packageName)
                 self.isLoadingPackages = false
+                self.lastErrorMessage = nil
             } catch {
+                guard !Task.isCancelled, self.packageLoadGeneration == generation else { return }
                 self.isLoadingPackages = false
+                self.lastErrorMessage = "Could not load installed apps: \(error.localizedDescription)"
             }
         }
     }

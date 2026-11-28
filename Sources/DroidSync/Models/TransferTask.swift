@@ -22,6 +22,7 @@ public enum TransferStatus: String, CaseIterable, Sendable {
 
 public struct TransferTask: Identifiable, Equatable, Sendable {
     public let id: UUID
+    public let serial: String
     public let filename: String
     public let sourcePath: String
     public let destinationPath: String
@@ -37,6 +38,7 @@ public struct TransferTask: Identifiable, Equatable, Sendable {
 
     public init(
         id: UUID = UUID(),
+        serial: String = "",
         filename: String,
         sourcePath: String,
         destinationPath: String,
@@ -51,6 +53,7 @@ public struct TransferTask: Identifiable, Equatable, Sendable {
         errorMessage: String? = nil
     ) {
         self.id = id
+        self.serial = serial
         self.filename = filename
         self.sourcePath = sourcePath
         self.destinationPath = destinationPath

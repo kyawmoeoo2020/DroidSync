@@ -16,6 +16,8 @@ public struct StorageLensView: View {
     @State private var folderItems: [StorageFolderItem] = []
     @State private var largeFileItems: [StorageLargeFile] = []
     @State private var isScanning = false
+    @State private var folderScanGeneration = UUID()
+    @State private var largeScanGeneration = UUID()
     @State private var minSizeThresholdMB: Int = 25
     @State private var actionFeedback: String = ""
 
@@ -243,12 +245,8 @@ public struct StorageLensView: View {
                 Text("This will permanently remove '\(file.name)' (\(file.formattedSize)) from '\(file.path)'.")
             }
         }
-        .sheet(isPresented: $previewManager.isPreviewing) {
-            if let url = previewManager.previewURL {
-                StorageQuickLookModal(url: url) {
-                    previewManager.closePreview()
-                }
-            }
+        .sheet(isPresented: $previewManager.isPresenting) {
+            DeviceQuickLookSheet()
         }
         .onAppear {
             if folderItems.isEmpty {
@@ -260,6 +258,16 @@ public struct StorageLensView: View {
                 scanLargeFiles()
             } else if newTab == .folders && folderItems.isEmpty {
                 scanFolderBreakdown()
+            }
+        }
+        .onChange(of: appState.selectedDevice?.id) { _, _ in
+            folderItems = []
+            largeFileItems = []
+            currentFolderPath = "/sdcard"
+            if currentTab == .folders {
+                scanFolderBreakdown()
+            } else {
+                scanLargeFiles()
             }
         }
     }
@@ -503,16 +511,21 @@ public struct StorageLensView: View {
     private func scanFolderBreakdown() {
         guard let device = appState.selectedDevice else { return }
         isScanning = true
+        let generation = UUID()
+        folderScanGeneration = generation
+        let path = currentFolderPath
 
         Task {
             do {
-                let items = try await ADBManager.shared.scanDirectoryBreakdown(serial: device.id, path: currentFolderPath)
+                let items = try await ADBManager.shared.scanDirectoryBreakdown(serial: device.id, path: path)
                 await MainActor.run {
+                    guard self.folderScanGeneration == generation else { return }
                     self.folderItems = items
                     self.isScanning = false
                 }
             } catch {
                 await MainActor.run {
+                    guard self.folderScanGeneration == generation else { return }
                     self.actionFeedback = "Failed to scan folder: \(error.localizedDescription)"
                     self.isScanning = false
                 }
@@ -523,16 +536,21 @@ public struct StorageLensView: View {
     private func scanLargeFiles() {
         guard let device = appState.selectedDevice else { return }
         isScanning = true
+        let generation = UUID()
+        largeScanGeneration = generation
+        let threshold = minSizeThresholdMB
 
         Task {
             do {
-                let files = try await ADBManager.shared.scanLargeFiles(serial: device.id, path: "/sdcard", minMB: minSizeThresholdMB)
+                let files = try await ADBManager.shared.scanLargeFiles(serial: device.id, path: "/sdcard", minMB: threshold)
                 await MainActor.run {
+                    guard self.largeScanGeneration == generation else { return }
                     self.largeFileItems = files
                     self.isScanning = false
                 }
             } catch {
                 await MainActor.run {
+                    guard self.largeScanGeneration == generation else { return }
                     self.actionFeedback = "Failed to scan large files: \(error.localizedDescription)"
                     self.isScanning = false
                 }
@@ -603,47 +621,6 @@ public struct StorageLensView: View {
                 await MainActor.run {
                     self.actionFeedback = "Failed to delete: \(error.localizedDescription)"
                 }
-            }
-        }
-    }
-}
-
-private struct StorageQuickLookModal: View {
-    let url: URL
-    let onClose: () -> Void
-
-    var body: some View {
-        VStack(spacing: 12) {
-            HStack {
-                Text(url.lastPathComponent)
-                    .font(.headline)
-                    .lineLimit(1)
-                Spacer()
-                Button("Close", action: onClose)
-            }
-            .padding(.horizontal, 16)
-            .padding(.top, 12)
-
-            Divider()
-
-            if let img = NSImage(contentsOf: url) {
-                Image(nsImage: img)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 600, maxHeight: 500)
-                    .padding()
-            } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "doc.fill")
-                        .font(.system(size: 64))
-                        .foregroundColor(.secondary)
-                    Text("Preview ready")
-                        .font(.headline)
-                    Button("Open in Default Mac App") {
-                        NSWorkspace.shared.open(url)
-                    }
-                }
-                .frame(width: 450, height: 280)
             }
         }
     }

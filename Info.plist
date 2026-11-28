@@ -22,6 +22,8 @@
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>DroidSync asks Terminal to run a Homebrew command when you choose to install scrcpy for screen mirroring.</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © 2026 Kyaw Moe Oo. All rights reserved.</string>
 </dict>

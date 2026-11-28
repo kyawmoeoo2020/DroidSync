@@ -43,10 +43,13 @@ public struct PhotoGalleryView: View {
     @State private var mediaItems: [PhotoItem] = []
     @State private var isLoading = false
     @State private var selectedMediaPaths: Set<String> = []
+    @State private var selectionAnchorPath: String?
     @State private var minThumbnailWidth: Double = 130.0
     @State private var galleryMessage = ""
     @State private var isGalleryError = false
     @State private var showingDeleteConfirmation = false
+    @State private var loadGeneration = UUID()
+    @State private var loadTask: Task<Void, Never>?
 
     @StateObject private var previewManager = PreviewManager.shared
 
@@ -105,6 +108,7 @@ public struct PhotoGalleryView: View {
                             }
                             .buttonStyle(PlainButtonStyle())
                             .help("Delete selected photos")
+                            .accessibilityLabel("Delete selected photos")
 
                             Button(action: { selectedMediaPaths.removeAll() }) {
                                 Image(systemName: "xmark.circle.fill")
@@ -112,6 +116,7 @@ public struct PhotoGalleryView: View {
                             }
                             .buttonStyle(PlainButtonStyle())
                             .help("Deselect all")
+                            .accessibilityLabel("Deselect all photos")
                         }
                         .padding(.horizontal, 8)
                         .padding(.vertical, 4)
@@ -292,12 +297,8 @@ public struct PhotoGalleryView: View {
             .opacity(0)
         )
         // QuickLook Sheet
-        .sheet(isPresented: $previewManager.isPreviewing) {
-            if let url = previewManager.previewURL {
-                QuickLookModalView(url: url) {
-                    previewManager.closePreview()
-                }
-            }
+        .sheet(isPresented: $previewManager.isPresenting) {
+            DeviceQuickLookSheet()
         }
         // Delete Confirmation Alert
         .alert(
@@ -322,8 +323,10 @@ public struct PhotoGalleryView: View {
     private func toggleSelectAll() {
         if isAllSelected {
             selectedMediaPaths.removeAll()
+            selectionAnchorPath = nil
         } else {
             selectedMediaPaths = Set(mediaItems.map(\.path))
+            selectionAnchorPath = mediaItems.last?.path
         }
     }
 
@@ -334,8 +337,10 @@ public struct PhotoGalleryView: View {
             } else {
                 selectedMediaPaths.insert(item.path)
             }
-        } else if NSEvent.modifierFlags.contains(.shift), let last = selectedMediaPaths.first,
-                  let lastIdx = mediaItems.firstIndex(where: { $0.path == last }),
+            selectionAnchorPath = item.path
+        } else if NSEvent.modifierFlags.contains(.shift),
+                  let anchor = selectionAnchorPath,
+                  let lastIdx = mediaItems.firstIndex(where: { $0.path == anchor }),
                   let curIdx = mediaItems.firstIndex(where: { $0.path == item.path }) {
             let start = min(lastIdx, curIdx)
             let end = max(lastIdx, curIdx)
@@ -345,27 +350,35 @@ public struct PhotoGalleryView: View {
         } else {
             if selectedMediaPaths.contains(item.path) && selectedMediaPaths.count == 1 {
                 selectedMediaPaths.removeAll()
+                selectionAnchorPath = nil
             } else {
                 selectedMediaPaths = [item.path]
+                selectionAnchorPath = item.path
             }
         }
     }
 
     private func loadMedia() {
         guard let device = appState.selectedDevice else { return }
+        loadTask?.cancel()
+        let generation = UUID()
+        loadGeneration = generation
         isLoading = true
         galleryMessage = ""
         isGalleryError = false
 
-        Task {
+        loadTask = Task {
             do {
                 let items = try await ADBManager.shared.fetchMediaFiles(serial: device.id, source: selectedSource)
                 await MainActor.run {
+                    guard self.loadGeneration == generation, !Task.isCancelled else { return }
                     self.mediaItems = items
+                    self.selectedMediaPaths = self.selectedMediaPaths.intersection(Set(items.map(\.path)))
                     self.isLoading = false
                 }
             } catch {
                 await MainActor.run {
+                    guard self.loadGeneration == generation, !Task.isCancelled else { return }
                     self.isLoading = false
                     self.galleryMessage = "Failed to load photos: \(error.localizedDescription)"
                     self.isGalleryError = true
@@ -377,7 +390,12 @@ public struct PhotoGalleryView: View {
     private func triggerQuickLook(item: PhotoItem) {
         guard let device = appState.selectedDevice else { return }
         Task {
-            await previewManager.quickLook(remotePath: item.path, filename: item.name, serial: device.id)
+            await previewManager.quickLook(
+                remotePath: item.path,
+                filename: item.name,
+                serial: device.id,
+                expectedSize: item.sizeBytes
+            )
         }
     }
 
@@ -498,9 +516,18 @@ private struct PhotoThumbnailCard: View {
                     self.thumbnailImage = cached
                     return
                 }
-                guard item.sizeBytes <= 25 * 1024 * 1024 else { return }
+                // Skip unknown or very large files rather than pulling hundreds
+                // of megabytes over USB just to draw a 320 px thumbnail.
+                guard item.sizeBytes > 0, item.sizeBytes <= 20 * 1024 * 1024 else { return }
+
+                let limiter = AsyncLimiter.thumbnails
+                await limiter.acquire()
+                defer { Task { await limiter.release() } }
+                guard !Task.isCancelled else { return }
+
                 do {
                     let data = try await ADBManager.shared.fetchMediaThumbnailData(serial: serial, remotePath: item.path)
+                    guard !Task.isCancelled else { return }
                     if let thumb = createThumbnail(from: data, maxPixelSize: 320) {
                         MediaThumbnailCache.shared.setThumbnail(thumb, for: item.path)
                         await MainActor.run {
@@ -508,7 +535,7 @@ private struct PhotoThumbnailCard: View {
                         }
                     }
                 } catch {
-                    // Fallback to placeholder icon
+                    // Keep the placeholder icon; the failure is not actionable here.
                 }
             }
 

@@ -6,6 +6,7 @@ public struct AppManagerView: View {
     @ObservedObject var appState: AppState
     @State private var searchPackageText = ""
     @State private var selectedAppIds: Set<String> = []
+    @State private var selectionAnchorId: String?
     @State private var isTargetedForApkDrop = false
     @State private var actionMessage = ""
     @State private var isActionError = false
@@ -223,8 +224,10 @@ public struct AppManagerView: View {
                             } else {
                                 selectedAppIds.insert(app.id)
                             }
-                        } else if NSEvent.modifierFlags.contains(.shift), let lastId = selectedAppIds.first,
-                                  let lastIdx = filteredApps.firstIndex(where: { $0.id == lastId }),
+                            selectionAnchorId = app.id
+                        } else if NSEvent.modifierFlags.contains(.shift),
+                                  let anchor = selectionAnchorId,
+                                  let lastIdx = filteredApps.firstIndex(where: { $0.id == anchor }),
                                   let curIdx = filteredApps.firstIndex(where: { $0.id == app.id }) {
                             let start = min(lastIdx, curIdx)
                             let end = max(lastIdx, curIdx)
@@ -233,6 +236,7 @@ public struct AppManagerView: View {
                             }
                         } else {
                             selectedAppIds = [app.id]
+                            selectionAnchorId = app.id
                         }
                     }
                     .contextMenu {
@@ -411,7 +415,15 @@ public struct AppManagerView: View {
             Task {
                 var path = app.apkPath
                 if path.isEmpty {
-                    path = (try? await ADBManager.shared.resolvePackageApkPath(serial: device.id, packageName: app.packageName)) ?? ""
+                    do {
+                        path = try await ADBManager.shared.resolvePackageApkPath(serial: device.id, packageName: app.packageName)
+                    } catch {
+                        await MainActor.run {
+                            self.actionMessage = "Could not locate APK for \(app.displayName): \(error.localizedDescription)"
+                            self.isActionError = true
+                        }
+                        return
+                    }
                 }
                 guard !path.isEmpty else {
                     await MainActor.run {
@@ -459,10 +471,16 @@ public struct AppManagerView: View {
             isActionError = false
             Task {
                 var exportedCount = 0
+                var failedCount = 0
                 for app in appsToExport {
                     var path = app.apkPath
                     if path.isEmpty {
-                        path = (try? await ADBManager.shared.resolvePackageApkPath(serial: device.id, packageName: app.packageName)) ?? ""
+                        do {
+                            path = try await ADBManager.shared.resolvePackageApkPath(serial: device.id, packageName: app.packageName)
+                        } catch {
+                            failedCount += 1
+                            continue
+                        }
                     }
                     if !path.isEmpty {
                         let filename = "\(app.displayName.replacingOccurrences(of: "/", with: "-")).apk"
@@ -476,12 +494,20 @@ public struct AppManagerView: View {
                             isDirectory: false
                         )
                         exportedCount += 1
+                    } else {
+                        failedCount += 1
                     }
                 }
                 let total = exportedCount
+                let failed = failedCount
                 await MainActor.run {
-                    self.actionMessage = "Queued \(total) APK backups to \(targetDirURL.lastPathComponent)"
-                    self.isActionError = false
+                    if failed > 0 {
+                        self.actionMessage = "Queued \(total) APK backups; \(failed) could not be located."
+                        self.isActionError = total == 0
+                    } else {
+                        self.actionMessage = "Queued \(total) APK backups to \(targetDirURL.lastPathComponent)"
+                        self.isActionError = false
+                    }
                 }
             }
         }
@@ -523,7 +549,15 @@ public struct AppManagerView: View {
         isActionError = false
         Task {
             do {
-                _ = try await ADBManager.shared.executeAdb(["-s", device.id, "uninstall", app.packageName])
+                let res = try await ADBManager.shared.executeAdbDetailed(["-s", device.id, "uninstall", app.packageName])
+                let output = res.combinedOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if res.exitCode != 0 || output.contains("Failure") || output.localizedCaseInsensitiveContains("not installed") {
+                    throw NSError(
+                        domain: "ADBManager",
+                        code: Int(res.exitCode != 0 ? res.exitCode : 1),
+                        userInfo: [NSLocalizedDescriptionKey: output.isEmpty ? "Uninstall failed." : output]
+                    )
+                }
                 await MainActor.run {
                     self.actionMessage = "Uninstalled \(app.displayName) successfully"
                     self.isActionError = false

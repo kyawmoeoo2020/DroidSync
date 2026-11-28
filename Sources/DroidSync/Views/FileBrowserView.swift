@@ -1,6 +1,7 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import AppKit
+import QuickLookUI
 
 public enum BrowserLayoutMode: String, CaseIterable, Identifiable {
     case list = "list"
@@ -29,6 +30,7 @@ public struct FileBrowserView: View {
     @State private var isDeepSearch = false
     @State private var isPerformingDeepSearch = false
     @State private var deepSearchResults: [DeviceFile] = []
+    @State private var deepSearchGeneration = UUID()
 
     private var displayedFiles: [DeviceFile] {
         if isDeepSearch && !appState.searchText.isEmpty {
@@ -446,12 +448,8 @@ public struct FileBrowserView: View {
                 }
             )
         }
-        .sheet(isPresented: $previewManager.isPreviewing) {
-            if let url = previewManager.previewURL {
-                QuickLookModalView(url: url) {
-                    previewManager.closePreview()
-                }
-            }
+        .sheet(isPresented: $previewManager.isPresenting) {
+            DeviceQuickLookSheet()
         }
         // Multi-Item Delete Confirmation Alert
         .alert(
@@ -831,11 +829,14 @@ public struct FileBrowserView: View {
         isPerformingDeepSearch = true
         browserMessage = "Searching device storage..."
         isBrowserError = false
+        let generation = UUID()
+        deepSearchGeneration = generation
 
         Task {
             do {
                 let results = try await ADBManager.shared.searchFiles(serial: device.id, basePath: "/sdcard", query: query)
                 await MainActor.run {
+                    guard self.deepSearchGeneration == generation else { return }
                     self.deepSearchResults = results
                     self.isPerformingDeepSearch = false
                     self.isDeepSearch = true
@@ -847,6 +848,7 @@ public struct FileBrowserView: View {
                 }
             } catch {
                 await MainActor.run {
+                    guard self.deepSearchGeneration == generation else { return }
                     self.isPerformingDeepSearch = false
                     self.browserMessage = "Deep search error: \(error.localizedDescription)"
                     self.isBrowserError = true
@@ -922,12 +924,28 @@ public struct FileBrowserView: View {
 
     private func createFolder() {
         guard !newFolderName.isEmpty, let device = appState.selectedDevice else { return }
-        let path = "\(appState.currentPath)/\(newFolderName)"
-        Task {
-            try? await ADBManager.shared.createDirectory(serial: device.id, remotePath: path)
-            newFolderName = ""
+        let targetName = newFolderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !targetName.isEmpty else {
             showingNewFolderDialog = false
-            appState.loadFiles(at: appState.currentPath)
+            return
+        }
+        let path = appState.currentPath.hasSuffix("/") ? "\(appState.currentPath)\(targetName)" : "\(appState.currentPath)/\(targetName)"
+        Task {
+            do {
+                try await ADBManager.shared.createDirectory(serial: device.id, remotePath: path)
+                await MainActor.run {
+                    self.newFolderName = ""
+                    self.showingNewFolderDialog = false
+                    self.browserMessage = "Created folder \"\(targetName)\""
+                    self.isBrowserError = false
+                    self.appState.loadFiles(at: self.appState.currentPath)
+                }
+            } catch {
+                await MainActor.run {
+                    self.browserMessage = "Failed to create folder: \(error.localizedDescription)"
+                    self.isBrowserError = true
+                }
+            }
         }
     }
 }
@@ -1077,53 +1095,73 @@ private struct NewFolderSheet: View {
     }
 }
 
-struct QuickLookModalView: View {
-    let url: URL
-    let onClose: () -> Void
+struct DeviceQuickLookSheet: View {
+    @ObservedObject var manager = PreviewManager.shared
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 0) {
             HStack {
-                Text(url.lastPathComponent)
+                Text(manager.previewTitle.isEmpty ? "Quick Look" : manager.previewTitle)
                     .font(.headline)
                     .lineLimit(1)
                 Spacer()
-                Button("Close", action: onClose)
+                Button("Close") {
+                    manager.closePreview()
+                }
+                .keyboardShortcut(.cancelAction)
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
+            .padding(.vertical, 12)
 
             Divider()
 
-            if let nsImage = NSImage(contentsOf: url) {
-                Image(nsImage: nsImage)
-                    .resizable()
-                    .scaledToFit()
-                    .frame(maxWidth: 600, maxHeight: 500)
-                    .padding()
-            } else if let text = try? String(contentsOf: url, encoding: .utf8) {
-                ScrollView {
-                    Text(text)
-                        .font(.system(.body, design: .monospaced))
-                        .padding()
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .frame(width: 600, height: 400)
-            } else {
-                VStack(spacing: 12) {
-                    Image(systemName: "doc.fill")
-                        .font(.system(size: 64))
+            if manager.isLoading {
+                VStack(spacing: 16) {
+                    ProgressView(value: manager.progress)
+                        .frame(width: 320)
+                    Text(manager.progress > 0
+                         ? "Downloading for preview… \(Int(manager.progress * 100))%"
+                         : "Preparing preview…")
+                        .font(.callout)
                         .foregroundColor(.secondary)
-                    Text("Preview not available directly in app.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    Button("Open in Default Mac App") {
-                        NSWorkspace.shared.open(url)
+                    Button("Cancel") {
+                        manager.cancelPreview()
                     }
+                    .keyboardShortcut(.cancelAction)
                 }
-                .frame(width: 450, height: 300)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(40)
+            } else if let error = manager.errorMessage {
+                VStack(spacing: 14) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 44))
+                        .foregroundColor(.orange)
+                    Text(error)
+                        .multilineTextAlignment(.center)
+                        .foregroundColor(.secondary)
+                        .frame(maxWidth: 460)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(40)
+            } else if let url = manager.previewURL {
+                QuickLookRepresentable(url: url)
             }
         }
+        .frame(minWidth: 720, minHeight: 520)
+    }
+}
+
+/// Native macOS Quick Look view, so PDFs, Office documents, videos, and audio
+/// all preview correctly instead of relying on a custom image/text viewer.
+struct QuickLookRepresentable: NSViewRepresentable {
+    let url: URL
+
+    func makeNSView(context: Context) -> NSView {
+        QLPreviewView(frame: .zero, style: .normal) ?? NSView(frame: .zero)
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        (view as? QLPreviewView)?.previewItem = url as NSURL
     }
 }
 

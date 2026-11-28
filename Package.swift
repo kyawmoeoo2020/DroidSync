@@ -18,6 +18,11 @@ let package = Package(
             resources: [
                 .process("Resources")
             ]
+        ),
+        .testTarget(
+            name: "DroidSyncTests",
+            dependencies: ["DroidSync"],
+            path: "Tests/DroidSyncTests"
         )
     ]
 )

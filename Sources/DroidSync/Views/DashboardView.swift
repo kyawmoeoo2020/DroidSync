@@ -14,11 +14,8 @@ public struct DashboardView: View {
     @State private var toolStatusMessage = ""
     @State private var toolStatusIsError = false
 
-    // Screen Recording
-    @State private var isRecordingScreen = false
-    @State private var recordingSession: ADBManager.ScreenRecordingSession?
-    @State private var recordingDuration = 0
-    @State private var recordingTimer: Timer?
+    // Screen Recording (owned globally so it survives navigation)
+    @ObservedObject private var recordingManager = ScreenRecordingManager.shared
 
     // Reboot Confirmation
     @State private var showRebootAlert = false
@@ -167,6 +164,9 @@ public struct DashboardView: View {
                         .cornerRadius(12)
                     }
 
+                    // System Specifications & Diagnostics
+                    DeviceSpecsCardView(device: device)
+
                     // Status Message Banner
                     if !toolStatusMessage.isEmpty {
                         HStack(spacing: 8) {
@@ -188,12 +188,37 @@ public struct DashboardView: View {
                         .cornerRadius(8)
                     }
 
+                    // Recording status (save success / failure / discard)
+                    if let recStatus = recordingManager.statusMessage, !recordingManager.isRecording {
+                        HStack(spacing: 8) {
+                            Image(systemName: "record.circle")
+                                .foregroundColor(.pink)
+                            Text(recStatus)
+                                .font(.system(size: 12, weight: .medium))
+                            Spacer()
+                            Button("Dismiss") {
+                                recordingManager.clearStatus()
+                            }
+                            .buttonStyle(PlainButtonStyle())
+                            .font(.caption)
+                            .foregroundColor(.secondary)
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.pink.opacity(0.12))
+                        .cornerRadius(8)
+                    }
+
                     // Device Tools & Quick Controls
                     VStack(alignment: .leading, spacing: 12) {
                         Text("Device Tools & Utilities")
                             .font(.headline)
 
-                        HStack(spacing: 12) {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 150, maximum: 230), spacing: 12)],
+                            alignment: .leading,
+                            spacing: 12
+                        ) {
                             // Screen Mirror Button
                             QuickActionButton(
                                 title: "Screen Mirror",
@@ -217,12 +242,12 @@ public struct DashboardView: View {
 
                             // Screen Record Button
                             QuickActionButton(
-                                title: isRecordingScreen ? "Stop (\(formatSeconds(recordingDuration)))" : "Record Screen",
-                                subtitle: isRecordingScreen ? "Recording active..." : "Capture Phone MP4",
-                                icon: isRecordingScreen ? "stop.circle.fill" : "record.circle",
-                                color: isRecordingScreen ? .red : .pink
+                                title: recordingManager.isRecording ? "Stop (\(recordingManager.formattedDuration))" : (recordingManager.hasPendingRecording ? "Save Recording" : "Record Screen"),
+                                subtitle: recordingManager.isRecording ? "Recording active..." : "Capture Phone MP4",
+                                icon: recordingManager.isRecording ? "stop.circle.fill" : "record.circle",
+                                color: recordingManager.isRecording ? .red : .pink
                             ) {
-                                toggleScreenRecording(serial: device.id)
+                                Task { await recordingManager.toggle(serial: device.id) }
                             }
 
                             // 1-Click Smart Backup Button
@@ -309,7 +334,11 @@ public struct DashboardView: View {
                         Text("Quick Navigation")
                             .font(.headline)
 
-                        HStack(spacing: 12) {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 150, maximum: 230), spacing: 12)],
+                            alignment: .leading,
+                            spacing: 12
+                        ) {
                             QuickActionButton(
                                 title: "Browse Files",
                                 subtitle: "Explore /sdcard",
@@ -423,6 +452,7 @@ public struct DashboardView: View {
         // Screen Mirror Helper Sheet
         .sheet(isPresented: $showScrcpyInstallSheet) {
             ScrcpyInstallSheet {
+                ADBManager.shared.resetScrcpyCache()
                 showScrcpyInstallSheet = false
             }
         }
@@ -455,26 +485,30 @@ public struct DashboardView: View {
     // MARK: - Actions
 
     private func triggerScreenMirror(serial: String) {
-        if ADBManager.shared.isScrcpyAvailable {
-            toolStatusMessage = "Launching Screen Mirror..."
-            toolStatusIsError = false
-            Task {
-                do {
-                    let title = "\(appState.selectedDevice?.name ?? "Android") — DroidSync Mirror"
-                    try await ADBManager.shared.launchScreenMirror(serial: serial, title: title)
-                    await MainActor.run {
-                        self.toolStatusMessage = "Screen Mirror active"
-                        self.toolStatusIsError = false
-                    }
-                } catch {
-                    await MainActor.run {
-                        self.toolStatusMessage = "Failed to launch mirror: \(error.localizedDescription)"
-                        self.toolStatusIsError = true
-                    }
+        toolStatusMessage = "Checking for scrcpy..."
+        toolStatusIsError = false
+        Task {
+            let available = await ADBManager.shared.checkScrcpyAvailability()
+            guard available else {
+                await MainActor.run {
+                    self.toolStatusMessage = ""
+                    self.showScrcpyInstallSheet = true
+                }
+                return
+            }
+            do {
+                let title = "\(appState.selectedDevice?.name ?? "Android") — DroidSync Mirror"
+                try await ADBManager.shared.launchScreenMirror(serial: serial, title: title)
+                await MainActor.run {
+                    self.toolStatusMessage = "Screen Mirror active"
+                    self.toolStatusIsError = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.toolStatusMessage = "Failed to launch mirror: \(error.localizedDescription)"
+                    self.toolStatusIsError = true
                 }
             }
-        } else {
-            showScrcpyInstallSheet = true
         }
     }
 
@@ -495,88 +529,6 @@ public struct DashboardView: View {
                 await MainActor.run {
                     self.isCapturingScreenshot = false
                     self.toolStatusMessage = "Screenshot failed: \(error.localizedDescription)"
-                    self.toolStatusIsError = true
-                }
-            }
-        }
-    }
-
-    private func toggleScreenRecording(serial: String) {
-        if isRecordingScreen {
-            stopScreenRecording()
-        } else {
-            startScreenRecording(serial: serial)
-        }
-    }
-
-    private func startScreenRecording(serial: String) {
-        toolStatusMessage = "Starting screen recording..."
-        toolStatusIsError = false
-
-        Task {
-            do {
-                let session = try await ADBManager.shared.startScreenRecording(serial: serial)
-                await MainActor.run {
-                    self.recordingSession = session
-                    self.isRecordingScreen = true
-                    self.recordingDuration = 0
-                    self.toolStatusMessage = "Recording device screen..."
-                    self.recordingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
-                        Task { @MainActor in
-                            self.recordingDuration += 1
-                        }
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.toolStatusMessage = "Recording error: \(error.localizedDescription)"
-                    self.toolStatusIsError = true
-                }
-            }
-        }
-    }
-
-    private func stopScreenRecording() {
-        recordingTimer?.invalidate()
-        recordingTimer = nil
-        isRecordingScreen = false
-
-        guard let session = recordingSession else { return }
-        toolStatusMessage = "Finalizing and saving screen recording..."
-        toolStatusIsError = false
-
-        let panel = NSSavePanel()
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyyMMdd_HHmmss"
-        panel.nameFieldStringValue = "DroidSync_Recording_\(formatter.string(from: Date())).mp4"
-        panel.allowedContentTypes = [.mpeg4Movie]
-        panel.canCreateDirectories = true
-
-        var targetURL: URL?
-        if panel.runModal() == .OK, let url = panel.url {
-            targetURL = url
-        } else {
-            targetURL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?
-                .appendingPathComponent("DroidSync_Recording_\(formatter.string(from: Date())).mp4")
-        }
-
-        guard let dest = targetURL else {
-            toolStatusMessage = "Recording cancelled"
-            return
-        }
-
-        Task {
-            do {
-                try await ADBManager.shared.stopScreenRecording(session: session, destinationURL: dest)
-                await MainActor.run {
-                    self.recordingSession = nil
-                    self.toolStatusMessage = "Screen recording saved: \(dest.lastPathComponent)"
-                    self.toolStatusIsError = false
-                    NSWorkspace.shared.activateFileViewerSelecting([dest])
-                }
-            } catch {
-                await MainActor.run {
-                    self.toolStatusMessage = "Failed to save recording: \(error.localizedDescription)"
                     self.toolStatusIsError = true
                 }
             }
@@ -634,12 +586,6 @@ public struct DashboardView: View {
                 }
             }
         }
-    }
-
-    private func formatSeconds(_ seconds: Int) -> String {
-        let mins = seconds / 60
-        let secs = seconds % 60
-        return String(format: "%02d:%02d", mins, secs)
     }
 
     private var dashboardLogo: NSImage? {
@@ -808,9 +754,15 @@ private struct ScreenshotPreviewSheet: View {
             if let tiff = image.tiffRepresentation,
                let bitmap = NSBitmapImageRep(data: tiff),
                let pngData = bitmap.representation(using: .png, properties: [:]) {
-                try? pngData.write(to: url)
-                saveStatusMessage = "Saved to \(url.lastPathComponent)"
-                NSWorkspace.shared.activateFileViewerSelecting([url])
+                do {
+                    try pngData.write(to: url)
+                    saveStatusMessage = "Saved to \(url.lastPathComponent)"
+                    NSWorkspace.shared.activateFileViewerSelecting([url])
+                } catch {
+                    saveStatusMessage = "Could not save screenshot: \(error.localizedDescription)"
+                }
+            } else {
+                saveStatusMessage = "Could not encode the screenshot as PNG."
             }
         }
     }

@@ -18,33 +18,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { event in
-            guard event.clickCount == 2, let window = event.window else {
+            guard event.clickCount == 2, let window = event.window, let contentView = window.contentView else {
                 return event
             }
 
-            let loc = event.locationInWindow
-            let windowHeight = max(window.frame.size.height, window.contentView?.frame.size.height ?? 0)
-            let titleBarHeight: CGFloat = 56.0
-
-            if loc.y >= windowHeight - titleBarHeight {
-                if let hitView = window.contentView?.hitTest(loc) {
-                    var current: NSView? = hitView
-                    var isInteractiveControl = false
-                    while let v = current {
-                        if v is NSControl {
-                            isInteractiveControl = true
-                            break
-                        }
-                        current = v.superview
-                    }
-                    if !isInteractiveControl {
-                        window.performZoom(nil)
-                        return nil
-                    }
-                } else {
-                    window.performZoom(nil)
-                    return nil
-                }
+            // Only the real title-bar area (outside the content view) should zoom.
+            // This avoids swallowing double-clicks on buttons or rows near the top.
+            let pointInContent = contentView.convert(event.locationInWindow, from: nil)
+            if !contentView.bounds.contains(pointInContent) {
+                window.performZoom(nil)
+                return nil
             }
 
             return event
@@ -74,7 +57,7 @@ struct DroidSyncApp: App {
     }
 
     var body: some Scene {
-        WindowGroup {
+        Window("DroidSync", id: "main") {
             MainView()
         }
         .windowStyle(TitleBarWindowStyle())
@@ -83,13 +66,13 @@ struct DroidSyncApp: App {
             SidebarCommands()
             CommandGroup(replacing: .appInfo) {
                 Button("About DroidSync") {
-                    showAboutPanel()
+                    Self.showAboutPanel()
                 }
             }
         }
     }
 
-    private func showAboutPanel() {
+    public static func showAboutPanel() {
         let appDockIcon: NSImage? = {
             if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns") ??
                          Bundle.module.url(forResource: "AppIcon", withExtension: "icns"),

@@ -48,8 +48,8 @@
 - **📋 On-Device File Clipboard**: Native macOS shortcut support for **Copy (`⌘C`)**, **Cut (`⌘X`)**, and **Paste (`⌘V`)** directly on Android device storage without transferring data through Mac RAM or disk.
 - **✏️ In-Place File & Folder Renaming**: Rename files and folders directly with right-click ➔ **Rename...**.
 - **🔍 Deep Device Search**: Search scope switcher to search the current directory or search everywhere across the entire phone storage recursively.
-- **Two-way Drag & Drop**: Drag files and folders directly between macOS Finder and your Android storage.
-- **👁 Quick Look (Spacebar Preview)**: Preview photos, audio, videos, and documents directly from the device without transferring them first.
+- **Drag & Drop Upload**: Drag files and folders from macOS Finder directly into your Android storage.
+- **👁 Quick Look (Spacebar Preview)**: Preview photos, audio, videos, PDFs, and documents with native macOS Quick Look. A temporary copy is downloaded first, with visible progress and a Cancel button.
 - **Real-Time Transfer Progress**: Accurate progress bar displaying real-time transfer speed (MB/s), bytes transferred, percentage, and estimated time remaining (ETA).
 - **Multi-Selection & Batch Actions**: True Shift-click range selection, `⌘`-click toggling, batch download, and multi-file deletion.
 - **On-Device APK Installation**: Right-click any `.apk` stored on the phone to install it directly without downloading to Mac.
@@ -63,7 +63,7 @@
 - **Apple Photos-Style Gallery**: Visual photo grid organized by source: **Camera (DCIM)**, **Pictures**, **Screenshots**, and **Videos**.
 - **Thumbnail Zoom Slider**: Dynamically resize photo thumbnails from compact to extra-large.
 - **1-Click Import to Mac**: Select multiple photos and batch export them straight into your Mac's Pictures or custom folder.
-- **Direct Quick Look**: Spacebar or double-click to view photos and videos in full resolution without downloading them first.
+- **Direct Quick Look**: Spacebar or double-click to view photos and videos with native macOS Quick Look (a temporary copy is downloaded with progress and Cancel).
 
 ### 📸 Device Screenshots & Screen Recording
 - **1-Click Screenshot Tool**: Captures full-resolution phone screenshots in sub-second time via native binary streaming (`exec-out screencap -p`).
@@ -93,7 +93,7 @@
 
 ### 📶 Wireless ADB Pairing (Wi-Fi Mode)
 - **Cable-Free Freedom**: Built-in wireless pairing assistant compatible with Android 11+ Wireless Debugging (pairing code + port).
-- Reconnect to previously paired devices over local Wi-Fi with one click.
+- Reconnect to previously paired devices over local Wi-Fi: your last IP and port are remembered, with one-click Connect and Disconnect buttons.
 
 ---
 
@@ -123,15 +123,40 @@ cd DroidSync
 # Build debug binary
 swift build
 
+# Run automated tests
+swift test
+
 # Run directly
 swift run DroidSync
 
-# Package release macOS App bundle
+# Package universal (Apple Silicon + Intel) release app bundle
 ./bundle.sh
 
 # Generate release macOS DMG installer
 ./build-dmg.sh
 ```
+
+### Signed & Notarized Releases
+`bundle.sh` produces a **universal** app (arm64 + x86_64). By default it uses an ad-hoc signature for local use. For distribution, provide a Developer ID identity and notarization profile:
+
+```bash
+export CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)"
+export NOTARY_PROFILE="droidsync-notary"   # created with: xcrun notarytool store-credentials
+./build-dmg.sh
+```
+
+With `NOTARY_PROFILE` set, the DMG is submitted to Apple's notary service and stapled automatically.
+
+---
+
+## 📖 Technical Documentation
+
+For in-depth architectural blueprints, feature specs, and developer guidelines, explore the **[DroidSync Documentation Hub](docs/README.md)**:
+
+- 📐 **[System Architecture](docs/ARCHITECTURE.md)**: Component diagrams, Swift 6 strict concurrency, and ADB subprocess pipelines.
+- 📱 **[Feature Catalog & Specs](docs/FEATURES.md)**: Deep breakdown of all 10 core features, keyboard shortcuts, and ADB commands.
+- 🛠️ **[Developer Handbook](docs/DEVELOPMENT.md)**: Environment setup, packaging workflows, and engineering quality directives.
+- 🤖 **[AI Agent Constitution](AGENTS.md)**: Mandatory rules, verification protocols, and behavioral directives for AI agents.
 
 ---
 

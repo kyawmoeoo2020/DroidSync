@@ -295,6 +295,18 @@ public struct TransferQueueBar: View {
                                             }
                                             .buttonStyle(PlainButtonStyle())
                                             .help("Cancel task")
+                                            .accessibilityLabel("Cancel task")
+                                        } else if task.status == .failed || task.status == .cancelled {
+                                            Button(action: {
+                                                transferManager.retryTask(id: task.id)
+                                            }) {
+                                                Image(systemName: "arrow.clockwise.circle")
+                                                    .font(.system(size: 13))
+                                                    .foregroundColor(.accentColor)
+                                            }
+                                            .buttonStyle(PlainButtonStyle())
+                                            .help("Retry transfer")
+                                            .accessibilityLabel("Retry transfer")
                                         }
                                     }
                                 }
